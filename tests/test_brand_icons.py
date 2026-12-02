@@ -59,3 +59,9 @@ def test_email_mark_keeps_its_white_box():
     html = server._intake_email_html({"name": "X", "description": ""}, [], "Head", "Intro", "CTA", "https://x/y")
     assert 'background:#ffffff;border-radius:7px;padding:4px;vertical-align:middle"><img src="' in html
     assert "/brand-mark.png" in html
+
+
+def test_sign_in_name_is_two_tone():
+    # BRAND-TWOTONE-1: "Frazil" in Frazil blue, "Flow" in navy, like the other Frazil tools.
+    assert '<span style="color:#0059A9">Frazil</span> Flow</h1>' in HTML
+    assert 'font-weight:900;color:#14283F;margin:0"><span' in HTML
