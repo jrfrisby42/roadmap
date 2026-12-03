@@ -61,7 +61,8 @@ def test_masthead_and_manual_use_the_tile_plus_text():
     assert HTML.count(lockup) == 2                                                   # rail brand + top-bar brand
     assert HTML.count("""'<span class="frz-man-lock"><img src="'+FLOW_LOGO_MARK+'" alt=""><span>Flow</span></span>'+""") == 2
     word_css = re.search(r"\.frz-beta \.frz-lockup-word \{([^}]*)\}", HTML).group(1)
-    assert "color:var(--frz-text)" in word_css and "font-weight:900" in word_css     # follows the theme (dark mode)
+    assert "color:#0059A9" in word_css and "font-weight:900" in word_css             # light: the tile's blue
+    assert "body.dark-mode .frz-beta .frz-lockup-word { color:var(--frz-text); }" in HTML   # dark: the theme text
 
 
 def test_email_mark_keeps_its_white_box():

@@ -22990,7 +22990,8 @@ if ('serviceWorker' in navigator) {
   .frz-beta .frz-lockup { display:flex; align-items:center; gap:9px; height:auto; text-decoration:none; }
   .frz-beta .frz-brandlink { text-decoration:none; }   /* the brand link must not underline the live "Flow" text */
   .frz-beta .frz-lockup img { width:30px; height:30px; display:block; flex-shrink:0; }
-  .frz-beta .frz-lockup-word { font-weight:900; font-size:23px; letter-spacing:-0.2px; color:var(--frz-text); white-space:nowrap; }
+  .frz-beta .frz-lockup-word { font-weight:900; font-size:23px; letter-spacing:-0.2px; color:#0059A9; white-space:nowrap; }   /* the tile's blue (MASTHEAD-BLUE-1) */
+  body.dark-mode .frz-beta .frz-lockup-word { color:var(--frz-text); }   /* dark: the theme text, the tile's blue is too dark on the dark rail */
   .frz-beta .frz-brand-name { font-weight:700; font-size:15px; white-space:nowrap; color:var(--frz-text); }
   .frz-beta .frz-scroll { flex:1; overflow-y:auto; padding:10px 8px; }
   .frz-beta .frz-section { margin-bottom:18px; }
