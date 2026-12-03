@@ -36,8 +36,8 @@ OUTPUTS = {
     "flow-mark-1024.png": "master (not served)",
     "flow-mark-128.png": "the mark in the app, portal pages and emails (shown at 22-54px)",
     "favicon.png": "/favicon.png, 64px, tuned for tab size (art larger, swooshes heavier)",
-    "icon-192.png": "PWA icon (rounded tile, transparent corners)",
-    "icon-512.png": "PWA icon (rounded tile, transparent corners)",
+    "icon-192.png": "PWA icon (full square, opaque, art inside the maskable safe zone)",
+    "icon-512.png": "PWA icon (full square, opaque, art inside the maskable safe zone)",
     "apple-touch-icon.png": "iOS home screen (full square; iOS rounds the corners)",
 }
 
@@ -130,8 +130,11 @@ def build(src):
         "flow-mark-1024.png": mark(1024),
         "flow-mark-128.png": mark(128),
         "favicon.png": mark(64, share=min(0.9, art_share * 1.06), radius=0.22, sw_boost=UP * 3),
-        "icon-192.png": mark(192),
-        "icon-512.png": mark(512),
+        # Opaque + full-bleed: a home screen fills transparent corners with black (PWA-ICON-BLEED-1),
+        # and the launcher crops the square to its own shape. Art at 0.88 keeps it inside the
+        # maskable safe circle (radius 0.40 of the side), so the manifest can say "any maskable".
+        "icon-192.png": mark(192, bleed=True, share=art_share * 0.88).convert("RGB"),
+        "icon-512.png": mark(512, bleed=True, share=art_share * 0.88).convert("RGB"),
         "apple-touch-icon.png": mark(180, bleed=True, share=art_share * 0.92).convert("RGB"),
     }
     for name, img in imgs.items():
