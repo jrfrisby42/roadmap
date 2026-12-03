@@ -24,11 +24,20 @@ def _png_info(data: bytes):
 
 
 def test_served_icons_have_the_right_sizes(client):
-    for path, size, ctype in (("/favicon.png", 64, 6), ("/icon-192.png", 192, 6), ("/icon-512.png", 512, 6),
+    for path, size, ctype in (("/favicon.png", 64, 6), ("/icon-192.png", 192, 2), ("/icon-512.png", 512, 2),
                               ("/apple-touch-icon.png", 180, 2), ("/brand-mark.png", 128, 6)):
         r = client.get(path)
         assert r.status_code == 200 and r.headers["content-type"] == "image/png", path
-        assert _png_info(r.content) == (size, size, ctype), path   # square; iOS icon opaque (full bleed)
+        assert _png_info(r.content) == (size, size, ctype), path   # square; home-screen icons opaque (full bleed)
+
+
+def test_home_screen_icons_are_opaque_and_maskable(client):
+    # PWA-ICON-BLEED-1: see-through corners showed as black on a phone's home screen.
+    icons = client.get("/manifest.webmanifest").json()["icons"]
+    assert [i["src"] for i in icons] == ["/icon-192.png", "/icon-512.png"]
+    assert all(i["purpose"] == "any maskable" for i in icons)
+    for i in icons:
+        assert _png_info(client.get(i["src"]).content)[2] == 2, i["src"]      # RGB: nothing to fill with black
 
 
 def test_served_icons_are_the_design_brand_files(client):
