@@ -23625,6 +23625,7 @@ if ('serviceWorker' in navigator) {
   .frz-beta .frz-rpt-table { border-collapse:collapse; width:100%; font-size:12px; }
   .frz-beta .frz-rpt-table th { text-align:left; padding:8px 10px; background:var(--frz-bg-sunken); border-bottom:2px solid var(--frz-border); font-size:10px; font-weight:800; text-transform:uppercase; letter-spacing:.4px; color:var(--frz-text-muted); white-space:nowrap; position:sticky; top:0; }
   .frz-beta .frz-rpt-table td { padding:7px 10px; border-bottom:1px solid var(--frz-border); vertical-align:top; }
+  .frz-beta .frz-rpt-table td.frz-rpt-statuscell { white-space:nowrap; }   /* RPT-PANELS-1: "In Progress" stays on one line */
   .frz-beta .frz-rpt-key { font-family:monospace; font-weight:700; white-space:nowrap; }
   .frz-beta .frz-rpt-num { text-align:right; white-space:nowrap; }
   .frz-beta .frz-rpt-desc { max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -28302,6 +28303,9 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
   // or '1' (collapsed) always wins and is never overwritten on load. A view preference, not a team setting.
   function _rptPanelsKey(){ try { return 'frazil_beta_rptpanels_'+((typeof uname==='function'?uname():'')||localStorage.getItem('frazil_rm_user')||''); } catch(e){ return 'frazil_beta_rptpanels_'; } }
   function _rptPanelsCollapsed(){ try { var v=localStorage.getItem(_rptPanelsKey()); return v===null ? true : v==='1'; } catch(e){ return true; } }
+  // RPT-PANELS-1: the button's own choice this page visit (null = none yet). Auto-expand used to override a
+  // stored "hidden" whenever a chip or Space was set, so Hide panels flipped the stored value and nothing moved.
+  var _rptPanelsChoice = null;
 
   function renderReports(){
     var host=document.getElementById('reportsBody'); if(!host) return;
@@ -28314,7 +28318,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
       // Key cell is a real link to the item page: normal click navigates in-app (SPA),
       // ctrl/cmd/middle-click keeps the href for open-in-new-tab.
       if(col.kind==='key')    return '<td class="frz-rpt-key"><a href="/item/'+r._id+'" class="frz-rpt-keylink" data-id="'+r._id+'" style="color:var(--frz-accent);font-weight:700;text-decoration:none">'+esc(String(v))+'</a></td>';
-      if(col.kind==='status') return '<td>'+(v?'<span class="'+(_call('statusCls',v)||'')+'" style="padding:1px 8px;border-radius:9px;font-size:11px;font-weight:700">'+esc(String(v))+'</span>':'<span class="frz-rpt-na">n/a</span>')+'</td>';
+      if(col.kind==='status') return '<td class="frz-rpt-statuscell">'+(v?'<span class="'+(_call('statusCls',v)||'')+'" style="padding:1px 8px;border-radius:9px;font-size:11px;font-weight:700">'+esc(String(v))+'</span>':'<span class="frz-rpt-na">n/a</span>')+'</td>';
       if(col.kind==='desc')   return '<td class="frz-rpt-desc" title="'+escA(String(v||''))+'">'+(v?esc(String(v).slice(0,80)):'<span class="frz-rpt-na">n/a</span>')+'</td>';
       if(col.ft)              return '<td class="frz-rpt-ft" title="'+escA(String(v||''))+'">'+(v?'<div class="frz-rpt-clamp">'+esc(String(v))+'</div>':'<span class="frz-rpt-na">n/a</span>')+'</td>';   // SLA-GATE-1 4b: clamp free-text height
       if(col.state)           return '<td style="white-space:nowrap">'+(v?esc(String(v)):'')+'</td>';   // RPT-DRILL-1 S1: SLA state string; BLANK (not n/a) where no state applies
@@ -28371,7 +28375,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
     var basisLbl=(f.basis==='completed'?'Completed':'Requested');   // All + Requested range over the requested date
     // RPT-LAY-1 2b: per-user collapse. RPT-DRILL-1 S2: auto-expand (TRANSIENT, no key write) while a drill
     // is active so a shared drill link is never visually empty; collapses back to preference when cleared.
-    var _panelsCollapsed=_rptPanelsCollapsed() && !_rptAutoExpand();
+    var _panelsCollapsed=(_rptPanelsChoice!==null) ? _rptPanelsChoice : (_rptPanelsCollapsed() && !_rptAutoExpand());
     var controls='<label>Show<select id="frzRptBasis">'+_rptOpt(f.basis,'all','All items')+_rptOpt(f.basis,'requested','Requested (open)')+_rptOpt(f.basis,'completed','Completed')+'</select></label>'
       +'<label>'+basisLbl+' from<input type="date" id="frzRptFrom" value="'+escA(f.from)+'"></label>'
       +'<label>to<input type="date" id="frzRptTo" value="'+escA(f.to)+'"></label>'
@@ -28413,7 +28417,8 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
     // refits to the freed space (or gives it back). Never writes to any shared/team key.
     var pt=document.getElementById('frzRptPanelsToggle');
     if(pt) pt.addEventListener('click', function(){
-      try{ localStorage.setItem(_rptPanelsKey(), _rptPanelsCollapsed()?'0':'1'); }catch(e){}
+      _rptPanelsChoice=!_panelsCollapsed;   // flip what is SHOWN (not the stored value), and remember it
+      try{ localStorage.setItem(_rptPanelsKey(), _rptPanelsChoice?'1':'0'); }catch(e){}
       renderReports();
     });
     // Key links: plain click opens the item in-app; modified clicks fall through to the href.

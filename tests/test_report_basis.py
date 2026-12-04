@@ -22,3 +22,14 @@ def test_parked_status_is_not_open_or_overdue():
     assert "var parkMap=_val('statusIsParked',{})||{};" in HTML
     assert "open: !termMap[p.status||''] && !parkMap[p.status||'']," in HTML
     assert "!termMap[p.status||''] && !parkMap[p.status||''])," in HTML           # overdue
+
+
+def test_hide_panels_flips_what_is_shown_even_with_a_filter_active():
+    # RPT-PANELS-1: auto-expand (a chip or Space set) used to override the stored choice, so the button did nothing.
+    assert "var _panelsCollapsed=(_rptPanelsChoice!==null) ? _rptPanelsChoice : (_rptPanelsCollapsed() && !_rptAutoExpand());" in HTML
+    assert "_rptPanelsChoice=!_panelsCollapsed;" in HTML
+
+
+def test_status_cell_does_not_wrap():
+    assert '<td class="frz-rpt-statuscell">' in HTML
+    assert ".frz-beta .frz-rpt-table td.frz-rpt-statuscell { white-space:nowrap; }" in HTML
