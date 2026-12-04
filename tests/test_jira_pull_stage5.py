@@ -249,3 +249,23 @@ def test_pull_now_reports_both_counts(client, team, admin_headers, monkeypatch):
     assert "create" in r and "refresh" in r
     assert r["createdCount"] == 0                            # no floor -> create not ready
     assert r["refreshedCount"] == 1                          # refresh advanced the pulled item
+
+
+def test_refresh_batches_keys_so_a_long_list_never_414s(team, monkeypatch):
+    """JIRA-REFRESH-CHUNK-1: 253 pulled keys in one GET JQL hit Jira's 414 and the whole refresh aborted
+    (2026-12-04). Keys now go in batches of _JIRA_KEY_CHUNK, and every batch's issues are applied."""
+    _seed_cfg(team)
+    keys = [f"FRAZ-{n}" for n in range(1, 254)]
+    for k in keys:
+        _insert(team, name=k, jiraSource="pull", jiraTickets=[k], status="New")
+    calls = []
+    def fake(jql, fields, cap=2000):
+        inside = jql[jql.index("(") + 1:jql.index(")")]
+        batch = [k.strip() for k in inside.split(",")]
+        calls.append(len(batch))
+        return [_iss(k, "Code Review") for k in batch]
+    monkeypatch.setattr(server, "_jira_search_all", fake)
+    monkeypatch.setattr(server, "jira_configured", lambda: True)
+    res = server._jira_refresh_pulled(team, "admin")
+    assert max(calls) <= server._JIRA_KEY_CHUNK and sum(calls) == 253 and len(calls) == 3
+    assert res["fetched"] == 253 and res["statusChanged"] == 253 and not res.get("aborted")

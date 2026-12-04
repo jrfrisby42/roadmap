@@ -13044,6 +13044,10 @@ def _board_open_sprints(board_id) -> list:
         start += 50
     return out
 
+# JIRA-REFRESH-CHUNK-1: "key in (...)" searches go in the URL (GET), so a long key list fails with 414. Every
+# key-list search batches at this size (the other fills already used 80-90).
+_JIRA_KEY_CHUNK = 90
+
 def _jira_search_all(jql: str, fields: str, cap: int = 2000) -> list:
     """Paginate /rest/api/3/search/jql via nextPageToken. Capped so a mis-built query can't fetch the
     whole history. Read-only."""
@@ -13721,11 +13725,12 @@ def _jira_refresh_pulled(team, actor):
     issue_by_key = {}
     if keys:
         try:
-            jql = "key in (" + ", ".join(keys) + ") ORDER BY key ASC"
-            for iss in _jira_search_all(jql, _PULL_FETCH_FIELDS):
-                issue_by_key[iss.get("key")] = iss
+            for i in range(0, len(keys), _JIRA_KEY_CHUNK):   # JIRA-REFRESH-CHUNK-1: one list of 253 keys hit Jira's 414 (URI too long)
+                jql = "key in (" + ", ".join(keys[i:i + _JIRA_KEY_CHUNK]) + ") ORDER BY key ASC"
+                for iss in _jira_search_all(jql, _PULL_FETCH_FIELDS):
+                    issue_by_key[iss.get("key")] = iss
         except Exception as e:
-            # SEARCH failure -> abort with zero writes. No partial state.
+            # SEARCH failure (any batch) -> abort with zero writes. No partial state.
             log.warning(f"[JiraRefresh] batch fetch failed, aborting with zero writes: {e}")
             return {**base, "aborted": True, "reason": f"Jira search failed: {e}"}
     base["fetched"] = len(issue_by_key)
@@ -14226,9 +14231,10 @@ def _link_pull_parents(team, actor, scope="all"):
     keys = sorted({k for _, k in pulled if k})
     issue_by_key = {}
     try:
-        jql = "key in (" + ", ".join(keys) + ") ORDER BY key ASC"
-        for iss in _jira_search_all(jql, _PULL_FETCH_FIELDS):
-            issue_by_key[iss.get("key")] = iss
+        for i in range(0, len(keys), _JIRA_KEY_CHUNK):   # JIRA-REFRESH-CHUNK-1: batched like the refresh
+            jql = "key in (" + ", ".join(keys[i:i + _JIRA_KEY_CHUNK]) + ") ORDER BY key ASC"
+            for iss in _jira_search_all(jql, _PULL_FETCH_FIELDS):
+                issue_by_key[iss.get("key")] = iss
     except Exception as e:
         log.warning(f"[JiraParent] {scope} parent-link batch fetch failed, aborting with zero writes: {e}")
         return {**base, "aborted": True, "reason": f"Jira search failed: {e}"}
