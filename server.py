@@ -13586,7 +13586,7 @@ def jira_pull(body: dict = Body({}), auth: dict = Depends(require_role("admin"))
 # ELSE. The 565 items that carry a Jira ticket but were created in Flow and pushed have no jiraSource, so
 # they are excluded by construction - their pod and assignee are Flow's decisions, never Jira's. Scope on
 # jiraSource, NEVER on jiraTickets being present or on the key matching.
-_PULL_REFRESH_FIELDS = ("status", "dev", "assignee", "start", "due", "storyPoints")   # the fields the refresh may ever write (JIRA-DATES-1: +start/due; JIRA-POINTS-1: +storyPoints)
+_PULL_REFRESH_FIELDS = ("status", "dev", "assignee", "start", "due", "storyPoints", "description")   # the fields the refresh may ever write (JIRA-DATES-1: +start/due; JIRA-POINTS-1: +storyPoints; JIRA-DESC-FILL-1: +description, only while blank)
 _PULL_REFRESH_DATES = (("start", "customfield_10025"), ("due", "duedate"))   # JIRA-DATES-1: Flow field <- Jira field
 
 def _refresh_one_pulled(current, issue, ctx, all_statuses, today=None, pid=None):
@@ -13606,7 +13606,9 @@ def _refresh_one_pulled(current, issue, ctx, all_statuses, today=None, pid=None)
     JIRA-DATES-1: start/due follow Jira ("Start date" customfield_10025 / duedate) - Jira owns a pulled
     item's schedule. A Jira value that differs from Flow's is applied; an EMPTY Jira date keeps Flow's last
     value (same rule as pod/assignee - a date cleared in Jira never wipes Flow's).
-    Description/summary/parent are otherwise never read here (create-time snapshot stands)."""
+    JIRA-DESC-FILL-1: a BLANK Flow description is filled from Jira's (same safe converter as the create). Issues are
+    often created in Jira first and described minutes later, after the pull already took an empty one; a
+    description anyone wrote in Flow is never replaced. Summary/parent are never read here (create-time snapshot)."""
     changed = {}
     f = issue.get("fields", {}) or {}
     jstatus = (f.get("status") or {}).get("name", "")
@@ -13658,6 +13660,11 @@ def _refresh_one_pulled(current, issue, ctx, all_statuses, today=None, pid=None)
             changed["start"] = ("", current["start"])
             if current.get("due") != _d0:
                 changed["due"] = (_d0 or "", current.get("due"))
+    if not re.sub(r"<[^>]*>|&nbsp;|\s", "", current.get("description") or ""):   # JIRA-DESC-FILL-1: blank in Flow only
+        _dh, _ = _adf_to_safe_html(f.get("description"))
+        if re.sub(r"<[^>]*>|&nbsp;|\s", "", _dh or ""):
+            changed["description"] = ("", f"filled from Jira ({len(_dh)} chars)")   # audit marker, not the text
+            current["description"] = _dh
     pod, reason = _jira_pull_pod(f.get("labels"), ctx["pods"])
     if reason == "matched":
         cur_pod = current.get("dev", "")
