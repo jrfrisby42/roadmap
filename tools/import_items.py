@@ -76,7 +76,8 @@ def main():
     devs = [d if isinstance(d, str) else (d or {}).get("name") for d in (cfg("developers", []) or [])]
     users = [u for u in (cfg("users", []) or []) if isinstance(u, dict) and not u.get("revoked")]
     if not any(u.get("username") == a.actor for u in users):
-        problems.append(f"actor '{a.actor}' is not a user in {a.team}")
+        problems.append(f"actor '{a.actor}' is not a user in {a.team} (admins: "
+                        f"{[u.get('username') for u in users if u.get('role') == 'admin']})")
     team_of, user_of = {}, {}
     for t in sorted({i["team"] for i in spec["items"]}):
         team_of[t] = pick("Team", t, [d for d in devs if d])
