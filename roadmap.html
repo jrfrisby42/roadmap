@@ -27938,10 +27938,10 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
       if(ownerScope && p.dev!==ownerScope) return false;                                              // owner-scoped editor
       if(state.project && state.project!=='__all__' && (p.product||'')!==state.project) return false;  // rail project scope (single source of truth)
       if(searchQ && !_call('itemMatchesSearch',p,searchQ)) return false;
-      // RPT-BASIS-1: Completed = finished items only, Requested = everything not finished (parked included -
-      // it is still not done), All = both. The date range reads the completed date on Completed, else requested.
+      // RPT-BASIS-1: Completed = finished items only, Requested = open work (not finished and not parked - J.R.:
+      // Inactive is not requested work), All = both. The range reads the completed date on Completed, else requested.
       if(f.basis==='completed' && !termMap[p.status||'']) return false;
-      if(f.basis==='requested' && termMap[p.status||'']) return false;
+      if(f.basis==='requested' && (termMap[p.status||''] || parkMap[p.status||''])) return false;
       if(f.from || f.to){                       // date-range over Requested (createdAt) OR Completed (completedAt) per basis
         var d=((f.basis==='completed' ? p.completedAt : p.createdAt)||'').slice(0,10);
         if(!d) return false;                     // no date on that basis = excluded when a range is set
@@ -28372,7 +28372,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
     // RPT-LAY-1 2b: per-user collapse. RPT-DRILL-1 S2: auto-expand (TRANSIENT, no key write) while a drill
     // is active so a shared drill link is never visually empty; collapses back to preference when cleared.
     var _panelsCollapsed=_rptPanelsCollapsed() && !_rptAutoExpand();
-    var controls='<label>Show<select id="frzRptBasis">'+_rptOpt(f.basis,'all','All items')+_rptOpt(f.basis,'requested','Requested (not completed)')+_rptOpt(f.basis,'completed','Completed')+'</select></label>'
+    var controls='<label>Show<select id="frzRptBasis">'+_rptOpt(f.basis,'all','All items')+_rptOpt(f.basis,'requested','Requested (open)')+_rptOpt(f.basis,'completed','Completed')+'</select></label>'
       +'<label>'+basisLbl+' from<input type="date" id="frzRptFrom" value="'+escA(f.from)+'"></label>'
       +'<label>to<input type="date" id="frzRptTo" value="'+escA(f.to)+'"></label>'
       +'<label>Group by<select id="frzRptGroup">'+_rptOpt(f.group,'','None')
@@ -37570,7 +37570,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
       '<h3>'+_mi('dashboard')+' Dashboard</h3>'+
       '<p>A management overview: a <b>capacity heatmap</b> per owner and week, <b>at-risk</b> and needs-decision items, estimate-vs-actual <b>variance</b>, and a <b>Maintenance &amp; Operations</b> section that reports each sprint’s maintenance-duty work.</p>'+
       '<h3>'+_mi('reports')+' Reports</h3>'+
-      '<p>Measures and breakdowns for the work that matches your filters. <b>KPI tiles</b> summarise open, overdue, completed, throughput and resolution/response times; a <b>Show</b> picker narrows it to all items, requested work that is not completed yet, or completed work (each with its own date range); a <b>Group by</b> pivot breaks the numbers down by owner, type, status and more; a parked status (such as Inactive) is not counted as open; and everything <b>exports to CSV</b>. Reports honours the top-bar chips and Saved Filters like the other views, with its own date-range and grouping controls. For support and IT teams it also surfaces <b>SLA</b> (on-time vs at-risk vs breached against your targets) and an <b>aging</b> view of how long open items have waited. Reports is available to editors and admins.</p>'+
+      '<p>Measures and breakdowns for the work that matches your filters. <b>KPI tiles</b> summarise open, overdue, completed, throughput and resolution/response times; a <b>Show</b> picker narrows it to all items, requested work that is still open, or completed work (each with its own date range); a <b>Group by</b> pivot breaks the numbers down by owner, type, status and more; a parked status (such as Inactive) is not counted as open; and everything <b>exports to CSV</b>. Reports honours the top-bar chips and Saved Filters like the other views, with its own date-range and grouping controls. For support and IT teams it also surfaces <b>SLA</b> (on-time vs at-risk vs breached against your targets) and an <b>aging</b> view of how long open items have waited. Reports is available to editors and admins.</p>'+
     '</div>'+
 
     // ── 4. Working with items ──
