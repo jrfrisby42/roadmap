@@ -27764,7 +27764,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
     _frzSyncSearchMode();
     renderReports();
   }
-  var _rptFilters = { from:'', to:'', basis:'requested', group:'' };   // Phase 1: report-local controls ONLY; owner/assignee/type/status/priority/dept now come from the SHARED chip bar (getSelected*)
+  var _rptFilters = { from:'', to:'', basis:'all', group:'' };   // Phase 1: report-local controls ONLY; owner/assignee/type/status/priority/dept now come from the SHARED chip bar (getSelected*)
   // ── RPT-DRILL-1 Stage 2 (D2): report-owned URL state ────────────────────────────────────────────
   // ALL keys are r-prefixed so every OTHER view ignores them - no ride-along, no teardown, no
   // provenance tracking. This is the same reason the calendar c-prefixes its filters (a bare `from`
@@ -27791,7 +27791,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
     return (dt.getUTCMonth()===mo-1 && dt.getUTCDate()===d) ? v : '';
   }
   var _RPT_URL = [
-    { p:'rbasis', get:function(){ return _rptFilters.basis; }, set:function(v){ _rptFilters.basis = (v==='completed'?'completed':'requested'); }, isDef:function(){ return _rptFilters.basis!=='completed'; } },
+    { p:'rbasis', get:function(){ return _rptFilters.basis; }, set:function(v){ _rptFilters.basis = (v==='completed'||v==='requested') ? v : 'all'; }, isDef:function(){ return _rptFilters.basis==='all'; } },   // RPT-BASIS-1: all (default) / requested = not completed / completed
     { p:'rfrom',  get:function(){ return _rptFilters.from; },  set:function(v){ _rptFilters.from = _rptIsoDate(v); }, isDef:function(){ return !_rptFilters.from; } },
     { p:'rto',    get:function(){ return _rptFilters.to; },    set:function(v){ _rptFilters.to = _rptIsoDate(v); }, isDef:function(){ return !_rptFilters.to; } },
     { p:'rgroup', get:function(){ return _rptFilters.group; }, set:function(v){ _rptFilters.group = (v && _RPT_GROUPS[v]) ? v : ''; }, isDef:function(){ return !_rptFilters.group; } },
@@ -27864,6 +27864,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
     var all=(_val('projects',[])||[]).filter(function(p){ return !p.archived && !p.hidden; });
     var f=_rptFilters, nowIso=new Date().toISOString(), today=nowIso.slice(0,10);
     var termMap=Object.assign({}, _val('statusIsTerminal',{})||{}); termMap[TRANSFERRED_STATUS]=true; termMap[DUPLICATE_STATUS]=true;   // overdue = past-due AND not terminal; TRANSFER-1/DUPLICATE-1: reserved statuses count as terminal (not open/overdue)
+    var parkMap=_val('statusIsParked',{})||{};   // RPT-BASIS-1: a parked status (IT's Inactive, Finance/Ops Backlogged) is not open work: not Open, Overdue or Aging
     // RPT-DRILL-1 Stage 1: state object -> column/CSV string. null (parked / pre-effectiveFrom /
     // no priority target / SLA disabled) -> '' (blank). The verbose no-first-touch `.full` ("Closed,
     // none recorded (3d to close)") is trimmed to "None recorded"; every other kind uses `.full` as-is.
@@ -27902,8 +27903,8 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
 
         jira:(p.jiraTickets||[]).join('; '),
         attachCount:(p.attachments||[]).length,
-        overdue: !!(due && due < today && !termMap[p.status||'']),
-        open: !termMap[p.status||''],
+        overdue: !!(due && due < today && !termMap[p.status||''] && !parkMap[p.status||'']),
+        open: !termMap[p.status||''] && !parkMap[p.status||''],
         // Calculated (null = not available):
         age: closed ? _rptDays(p.createdAt, p.completedAt) : _rptDays(p.createdAt, nowIso),
         resolutionTime: _rptDays(p.createdAt, p.completedAt),
@@ -27937,6 +27938,10 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
       if(ownerScope && p.dev!==ownerScope) return false;                                              // owner-scoped editor
       if(state.project && state.project!=='__all__' && (p.product||'')!==state.project) return false;  // rail project scope (single source of truth)
       if(searchQ && !_call('itemMatchesSearch',p,searchQ)) return false;
+      // RPT-BASIS-1: Completed = finished items only, Requested = everything not finished (parked included -
+      // it is still not done), All = both. The date range reads the completed date on Completed, else requested.
+      if(f.basis==='completed' && !termMap[p.status||'']) return false;
+      if(f.basis==='requested' && termMap[p.status||'']) return false;
       if(f.from || f.to){                       // date-range over Requested (createdAt) OR Completed (completedAt) per basis
         var d=((f.basis==='completed' ? p.completedAt : p.createdAt)||'').slice(0,10);
         if(!d) return false;                     // no date on that basis = excluded when a range is set
@@ -28363,11 +28368,11 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
     }
     // ── report-local controls ONLY (the shared owner/type/status/etc. live in the top chip bar).
     //    Date basis + range + Group by have no top-bar equivalent, so they sit in this strip. ──
-    var basisLbl=(f.basis==='completed'?'Completed':'Requested');
+    var basisLbl=(f.basis==='completed'?'Completed':'Requested');   // All + Requested range over the requested date
     // RPT-LAY-1 2b: per-user collapse. RPT-DRILL-1 S2: auto-expand (TRANSIENT, no key write) while a drill
     // is active so a shared drill link is never visually empty; collapses back to preference when cleared.
     var _panelsCollapsed=_rptPanelsCollapsed() && !_rptAutoExpand();
-    var controls='<label>Date basis<select id="frzRptBasis">'+_rptOpt(f.basis,'requested','Requested')+_rptOpt(f.basis,'completed','Completed')+'</select></label>'
+    var controls='<label>Show<select id="frzRptBasis">'+_rptOpt(f.basis,'all','All items')+_rptOpt(f.basis,'requested','Requested (not completed)')+_rptOpt(f.basis,'completed','Completed')+'</select></label>'
       +'<label>'+basisLbl+' from<input type="date" id="frzRptFrom" value="'+escA(f.from)+'"></label>'
       +'<label>to<input type="date" id="frzRptTo" value="'+escA(f.to)+'"></label>'
       +'<label>Group by<select id="frzRptGroup">'+_rptOpt(f.group,'','None')
@@ -37565,7 +37570,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
       '<h3>'+_mi('dashboard')+' Dashboard</h3>'+
       '<p>A management overview: a <b>capacity heatmap</b> per owner and week, <b>at-risk</b> and needs-decision items, estimate-vs-actual <b>variance</b>, and a <b>Maintenance &amp; Operations</b> section that reports each sprint’s maintenance-duty work.</p>'+
       '<h3>'+_mi('reports')+' Reports</h3>'+
-      '<p>Measures and breakdowns for the work that matches your filters. <b>KPI tiles</b> summarise open, overdue, completed, throughput and resolution/response times; a <b>Requested / Completed</b> date basis and a <b>Group by</b> pivot break the numbers down by owner, type, status and more; and everything <b>exports to CSV</b>. Reports honours the top-bar chips and Saved Filters like the other views, with its own date-range and grouping controls. For support and IT teams it also surfaces <b>SLA</b> (on-time vs at-risk vs breached against your targets) and an <b>aging</b> view of how long open items have waited. Reports is available to editors and admins.</p>'+
+      '<p>Measures and breakdowns for the work that matches your filters. <b>KPI tiles</b> summarise open, overdue, completed, throughput and resolution/response times; a <b>Show</b> picker narrows it to all items, requested work that is not completed yet, or completed work (each with its own date range); a <b>Group by</b> pivot breaks the numbers down by owner, type, status and more; a parked status (such as Inactive) is not counted as open; and everything <b>exports to CSV</b>. Reports honours the top-bar chips and Saved Filters like the other views, with its own date-range and grouping controls. For support and IT teams it also surfaces <b>SLA</b> (on-time vs at-risk vs breached against your targets) and an <b>aging</b> view of how long open items have waited. Reports is available to editors and admins.</p>'+
     '</div>'+
 
     // ── 4. Working with items ──
