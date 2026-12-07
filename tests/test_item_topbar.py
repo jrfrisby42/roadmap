@@ -11,7 +11,9 @@ HTML = (pathlib.Path(__file__).resolve().parent.parent / "roadmap.html").read_te
 
 def test_watch_and_flag_live_under_the_title_not_in_the_top_bar():
     assert "_acts.id='frzIpActions'; _acts.className='frz-ip-actions';" in HTML
-    assert "_ipMeta.parentElement.insertBefore(_acts, _ipMeta.nextSibling);" in HTML
+    assert "_ipMeta.parentElement.insertBefore(_acts, _ipTitle.nextSibling);" in HTML   # ITEM-TITLE-ACTIONS-1: beside the title
+    assert ".frz-beta .frz-ip-titlerow { display:flex; flex-wrap:wrap;" in HTML         # wraps under it only when there is no room
+    assert ".frz-beta .frz-ip-titlerow #ipTitle { flex:1 1 320px; min-width:0; }" in HTML
     assert "badges += '<button class=\"frz-watch\" id=\"frzWatchBtn\"" not in HTML      # no longer in #frzBadges
     assert HTML.count('id="frzWatchBtn"') == 1 and HTML.count('id="frzFlagBtn"') == 1
 

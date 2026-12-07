@@ -24417,7 +24417,10 @@ if ('serviceWorker' in navigator) {
   .frz-beta .frz-search:focus-within { border-color:var(--frz-accent); }
   .frz-beta .frz-search-ic { position:absolute; left:9px; color:var(--frz-text-muted); pointer-events:none; }
   /* ITEM-TOPBAR-1: Watch + Flag row under the item title; narrow windows fold search into a magnifier + New item into a plus. */
-  .frz-beta .frz-ip-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:8px 0 2px; }
+  .frz-beta .frz-ip-titlerow { display:flex; flex-wrap:wrap; align-items:flex-start; column-gap:16px; }
+  .frz-beta .frz-ip-titlerow #ipTitle { flex:1 1 320px; min-width:0; }   /* the title keeps at least 320px before the buttons wrap below it */
+  .frz-beta .frz-ip-titlerow #ipMeta { flex:1 0 100%; }
+  .frz-beta .frz-ip-actions { display:flex; align-items:center; gap:8px; margin:3px 0 4px auto; flex-shrink:0; }
   .frz-beta .frz-searchbtn { display:none; width:32px; height:32px; align-items:center; justify-content:center; border:1px solid var(--frz-border-strong); border-radius:7px; background:var(--frz-bg-surface); color:var(--frz-text-secondary); cursor:pointer; flex-shrink:0; }
   .frz-beta .frz-searchbtn:hover { border-color:var(--frz-accent); color:var(--frz-accent); }
   .frz-beta .frz-searchbtn svg { width:16px; height:16px; flex-shrink:0; }
@@ -30209,12 +30212,13 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
     // ITEM-TOPBAR-1: Watch + Flag belong to the item, so they sit in a row under the title (they used to crowd
     // the top bar and slide over the crumbs on a narrow window). Views stays above: it switches app views.
     var _acts=document.getElementById('frzIpActions'); if(_acts && _acts.parentElement) _acts.parentElement.removeChild(_acts);
-    var _ipMeta=document.getElementById('ipMeta');
-    if(_ipMeta && _ipMeta.parentElement){
+    var _ipMeta=document.getElementById('ipMeta'), _ipTitle=document.getElementById('ipTitle');
+    if(_ipMeta && _ipMeta.parentElement && _ipTitle){
       _acts=document.createElement('div'); _acts.id='frzIpActions'; _acts.className='frz-ip-actions';
       _acts.innerHTML='<button class="frz-watch" id="frzWatchBtn" title="Watch this item">'+IC.bell+'<span>Watch</span></button>'   // Stage 3b
         +'<button class="frz-watch" id="frzFlagBtn" title="Flag an issue"><svg class="frz-ic" viewBox="0 0 16 16" style="width:13px;height:13px"><path d="M4 14V3M4 3.5C5.5 2.5 7 2.5 8.5 3.5S11.5 4.5 13 3.5V9c-1.5 1-3 1-4.5 0S5.5 8 4 9"/></svg><span>Flag</span></button>';   // item 4: reuse production flag dialog
-      _ipMeta.parentElement.insertBefore(_acts, _ipMeta.nextSibling);
+      _ipMeta.parentElement.classList.add('frz-ip-titlerow');   // ITEM-TITLE-ACTIONS-1: beside the title, wrapping under it only when there is no room
+      _ipMeta.parentElement.insertBefore(_acts, _ipTitle.nextSibling);
     }
     loadWatchState(id);
     // ITEM-VIEWNAV-1: wire the Views pill (flag-on only, so the element may be absent). Click opens the
