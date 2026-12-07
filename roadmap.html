@@ -27862,7 +27862,9 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
     // detection, so columns don't appear/disappear as you filter). Calculated metrics are null
     // when their source timestamp is missing - NEVER 0 (rendered "n/a", exported blank).
     // Exclude archived AND hidden (hidden = the Gantt-visibility flag / utility rows).
-    var all=(_val('projects',[])||[]).filter(function(p){ return !p.archived && !p.hidden; });
+    // RPT-RESERVED-1: a Transferred record (the ticket now lives in another Org) or a Duplicate is neither opened
+    // nor closed work here - left out of every count, panel, list and CSV. They stay in the List + item page.
+    var all=(_val('projects',[])||[]).filter(function(p){ return !p.archived && !p.hidden && p.status!==TRANSFERRED_STATUS && p.status!==DUPLICATE_STATUS; });
     var f=_rptFilters, nowIso=new Date().toISOString(), today=nowIso.slice(0,10);
     var termMap=Object.assign({}, _val('statusIsTerminal',{})||{}); termMap[TRANSFERRED_STATUS]=true; termMap[DUPLICATE_STATUS]=true;   // overdue = past-due AND not terminal; TRANSFER-1/DUPLICATE-1: reserved statuses count as terminal (not open/overdue)
     var parkMap=_val('statusIsParked',{})||{};   // RPT-BASIS-1: a parked status (IT's Inactive, Finance/Ops Backlogged) is not open work: not Open, Overdue or Aging
