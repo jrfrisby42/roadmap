@@ -33,3 +33,9 @@ def test_hide_panels_flips_what_is_shown_even_with_a_filter_active():
 def test_status_cell_does_not_wrap():
     assert '<td class="frz-rpt-statuscell">' in HTML
     assert ".frz-beta .frz-rpt-table td.frz-rpt-statuscell { white-space:nowrap; }" in HTML
+
+
+def test_transferred_and_duplicate_are_left_out_of_reports():
+    # RPT-RESERVED-1: not opened, not closed - out of every Show option, tile, panel and the CSV.
+    assert ("return !p.archived && !p.hidden && p.status!==TRANSFERRED_STATUS && p.status!==DUPLICATE_STATUS; });"
+            in HTML)
