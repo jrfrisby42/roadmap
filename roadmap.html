@@ -24416,6 +24416,21 @@ if ('serviceWorker' in navigator) {
   .frz-beta .frz-search { position:relative; display:inline-flex; align-items:center; width:230px; height:32px; background:var(--frz-bg-surface); border:1px solid var(--frz-border-strong); border-radius:7px; box-sizing:border-box; }
   .frz-beta .frz-search:focus-within { border-color:var(--frz-accent); }
   .frz-beta .frz-search-ic { position:absolute; left:9px; color:var(--frz-text-muted); pointer-events:none; }
+  /* ITEM-TOPBAR-1: Watch + Flag row under the item title; narrow windows fold search into a magnifier + New item into a plus. */
+  .frz-beta .frz-ip-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:8px 0 2px; }
+  .frz-beta .frz-searchbtn { display:none; width:32px; height:32px; align-items:center; justify-content:center; border:1px solid var(--frz-border-strong); border-radius:7px; background:var(--frz-bg-surface); color:var(--frz-text-secondary); cursor:pointer; flex-shrink:0; }
+  .frz-beta .frz-searchbtn:hover { border-color:var(--frz-accent); color:var(--frz-accent); }
+  .frz-beta .frz-searchbtn svg { width:16px; height:16px; flex-shrink:0; }
+  @media (min-width:641px) and (max-width:1100px){
+    .frz-beta .frz-topbar { position:relative; }
+    .frz-beta .frz-searchbtn { display:inline-flex; }
+    .frz-beta .frz-topbar .frz-search { display:none; }
+    .frz-beta.frz-search-open .frz-topbar .frz-search { display:inline-flex; position:absolute; left:12px; right:12px; top:50%; transform:translateY(-50%); width:auto; height:36px; z-index:120; box-shadow:0 6px 18px rgba(20,40,63,.14); border-color:var(--frz-accent); }
+    .frz-beta.frz-search-open .frz-search-results { left:0; right:0; width:auto; max-width:none; }
+    .frz-beta #frzNewItem { padding:6px 9px; gap:0; }
+    .frz-beta #frzNewItem .frz-newitem-lbl { display:none; }
+    .frz-beta #frzNewItem svg { width:15px; height:15px; }
+  }
   .frz-beta .frz-search input { flex:1; min-width:0; border:0; background:transparent; outline:none; font:inherit; font-size:13px; color:var(--frz-text); padding:0 10px 0 30px; border-radius:7px; }
   .frz-beta .frz-search-results { position:absolute; top:calc(100% + 5px); right:0; width:340px; max-width:70vw; background:var(--frz-bg-surface); border:1px solid var(--frz-border); border-radius:8px; box-shadow:0 10px 30px rgba(20,40,63,.18); max-height:360px; overflow-y:auto; z-index:60; }
   .frz-beta .frz-search-res { display:flex; align-items:center; gap:8px; padding:8px 12px; cursor:pointer; border-bottom:1px solid var(--frz-border); }
@@ -25451,6 +25466,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
           '<div class="frz-topbar-left" id="frzLeft"></div>'+
           '<div class="frz-topbar-right">'+
             '<div class="frz-badges" id="frzBadges"></div>'+
+            '<button class="frz-searchbtn" id="frzSearchBtn" aria-label="Search items" title="Search items (/ or Ctrl+K)"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="22" y2="22"/></svg></button>'+   // ITEM-TOPBAR-1: narrow windows
             '<div id="frzSearchSlot" class="frz-search">'+
               '<svg class="frz-search-ic" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="22" y2="22"/></svg>'+
               '<input id="frzSearch" type="text" placeholder="Search items…" autocomplete="off" aria-label="Search items" title="Tip: press Ctrl+K (Cmd+K on Mac) to jump to any item or view">'+
@@ -25460,7 +25476,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
               '<button class="frz-bell" id="frzBell" aria-label="Notifications" title="Notifications">'+IC.bell+'<span class="frz-bell-badge" id="frzBellBadge" hidden>0</span></button>'+
               '<div class="frz-notif" id="frzNotif" hidden></div>'+
             '</div>'+
-            '<button class="frz-newitem" id="frzNewItem">'+IC.plus+'New item</button>'+
+            '<button class="frz-newitem" id="frzNewItem" aria-label="New item" title="New item">'+IC.plus+'<span class="frz-newitem-lbl">New item</span></button>'+
             '<div class="frz-acct-wrap">'+
               '<button class="frz-avatar" id="frzAvatar" aria-label="Account"></button>'+
               '<div class="frz-acct-menu" id="frzAcctMenu" hidden>'+
@@ -30189,9 +30205,17 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
     if(_frzIA()){
       badges += '<button class="frz-watch frz-views-pill" id="frzViewsPill" aria-haspopup="menu" aria-expanded="false" title="Go to a view (keeps your current filters)"><span>Views</span>'+IC.caret+'</button>';
     }
-    badges += '<button class="frz-watch" id="frzWatchBtn" title="Watch this item">'+IC.bell+'<span>Watch</span></button>';   // Stage 3b
-    badges += '<button class="frz-watch" id="frzFlagBtn" title="Flag an issue"><svg class="frz-ic" viewBox="0 0 16 16" style="width:13px;height:13px"><path d="M4 14V3M4 3.5C5.5 2.5 7 2.5 8.5 3.5S11.5 4.5 13 3.5V9c-1.5 1-3 1-4.5 0S5.5 8 4 9"/></svg><span>Flag</span></button>';   // item 4: reuse production flag dialog
     document.getElementById('frzBadges').innerHTML = badges;
+    // ITEM-TOPBAR-1: Watch + Flag belong to the item, so they sit in a row under the title (they used to crowd
+    // the top bar and slide over the crumbs on a narrow window). Views stays above: it switches app views.
+    var _acts=document.getElementById('frzIpActions'); if(_acts && _acts.parentElement) _acts.parentElement.removeChild(_acts);
+    var _ipMeta=document.getElementById('ipMeta');
+    if(_ipMeta && _ipMeta.parentElement){
+      _acts=document.createElement('div'); _acts.id='frzIpActions'; _acts.className='frz-ip-actions';
+      _acts.innerHTML='<button class="frz-watch" id="frzWatchBtn" title="Watch this item">'+IC.bell+'<span>Watch</span></button>'   // Stage 3b
+        +'<button class="frz-watch" id="frzFlagBtn" title="Flag an issue"><svg class="frz-ic" viewBox="0 0 16 16" style="width:13px;height:13px"><path d="M4 14V3M4 3.5C5.5 2.5 7 2.5 8.5 3.5S11.5 4.5 13 3.5V9c-1.5 1-3 1-4.5 0S5.5 8 4 9"/></svg><span>Flag</span></button>';   // item 4: reuse production flag dialog
+      _ipMeta.parentElement.insertBefore(_acts, _ipMeta.nextSibling);
+    }
     loadWatchState(id);
     // ITEM-VIEWNAV-1: wire the Views pill (flag-on only, so the element may be absent). Click opens the
     // dropdown via openPop (shared dismissal). The pill keeps focus, so Escape on it also closes the menu.
@@ -31252,6 +31276,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
   function _frzSearchJump(id){
     var sb=document.getElementById('frzSearchResults'), si=document.getElementById('frzSearch');
     if(sb){ sb.hidden=true; sb.innerHTML=''; } if(si){ si.value=''; si.blur(); }
+    root.classList.remove('frz-search-open');   // ITEM-TOPBAR-1: close the narrow-window search after a pick
     openItem(parseInt(id,10));
   }
   // Set the top-bar input's mode: global search on the item page, per-view filter
@@ -31568,7 +31593,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
       var typing = !!(ae && (ae.tagName==='INPUT' || ae.tagName==='TEXTAREA' || ae.isContentEditable));
       if (typing) { if(e.key==='Escape' && state.pop) closePop(); return; }
       if (e.key==='['){ e.preventDefault(); toggleCollapse(); }
-      else if (e.key==='/'){ e.preventDefault(); var si=document.getElementById('frzSearch'); if(si) si.focus(); }
+      else if (e.key==='/'){ e.preventDefault(); var si=document.getElementById('frzSearch'); if(si){ if(window.innerWidth<=1100) root.classList.add('frz-search-open'); si.focus(); } }   // ITEM-TOPBAR-1: open the folded box first
       else if (e.key==='Escape' && state.pop){ closePop(); }
     });
     document.getElementById('frzSaveBtn').addEventListener('click', function(e){ e.stopPropagation(); saveCurrent(this); });
@@ -31613,6 +31638,15 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
     }); } catch(e){}
     // Escape closes the phone search overlay.
     document.addEventListener('keydown', function(e){ if(e.key==='Escape' && root.classList.contains('frz-search-open')) root.classList.remove('frz-search-open'); });
+    // ITEM-TOPBAR-1: narrow windows (641-1100px) fold the search box into a magnifier; clicking it opens the
+    // search ACROSS the top bar (the same .frz-search-open state the phone uses). A click outside closes it.
+    var sbtn=document.getElementById('frzSearchBtn');
+    if(sbtn){ sbtn.addEventListener('click', function(e){ e.stopPropagation(); root.classList.add('frz-search-open'); var inp=document.getElementById('frzSearch'); if(inp) inp.focus(); }); }
+    document.addEventListener('mousedown', function(e){
+      if(!root.classList.contains('frz-search-open') || window.innerWidth<=640) return;   // the phone overlay keeps its own open/close
+      if(e.target.closest && e.target.closest('#frzSearchSlot,#frzSearchBtn')) return;
+      root.classList.remove('frz-search-open');
+    });
     document.getElementById('frzSettings').addEventListener('click', function(){ var m=document.getElementById('frzAcctMenu'); if(m) m.hidden=true; openSettings(); });   // Stage 4a: tabbed Settings. RAIL-TIDY-1: now in the account menu - close it on click.
     window._frzNav = navigate;   // bridge so classic-scope code (openAdminPanel) can route into the Flow shell
     window._frzSyncURL = syncURL;   // ADOPT-1: bridge so the List sort (block-B _listSetSort) can push its state into the URL
