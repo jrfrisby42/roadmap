@@ -36525,6 +36525,9 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
         e.stopPropagation();                                            // pre-empt classic openItemPage
         var _rid=parseInt(row.dataset.id,10);
         if(window.innerWidth<=640){ openItem(_rid); return; }           // mobile: full page, not the side panel
+        // LIST-SECOND-CLICK-1: clicking the row whose panel is already open (a second click, or a double-click)
+        // opens the full item page. Controls inside the row keep their own click.
+        if(state.panelId===_rid && !e.target.closest('a,button,select,input,textarea,[contenteditable="true"]')){ openItem(_rid); return; }
         frzOpenPanel(_rid);
       }, true);   // CAPTURE - runs before the classic bubble handler
       // keep the active-row highlight across list re-renders (filter / page / tree toggle)
