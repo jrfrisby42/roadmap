@@ -198,7 +198,9 @@ def test_shipped_carries_the_tag_only_on_tracked_teams(team):
     rb = {"by": "dev", "team": "Wasatch", "who": "Henry Doan", "sure": True, "src": "jira", "why": "w", "at": "x"}
     a = _item(team, resolvedBy=rb)
     b = _item(team, dev="Wasatch", resolvedBy=rb)
-    m = server._shipped_model(team)
+    # The items finished 2 days ago (_item), which is LAST month on the 1st-2nd: ask for that month,
+    # not the default current one, so this doesn't fail at the start of every month.
+    m = server._shipped_model(team, month=(date.today() - timedelta(days=2)).strftime("%Y-%m"))
     by = {x["id"]: x for x in m["items"]}
     assert m["rbTeams"] == ["Support"]
     assert by[a]["rb"]["by"] == "dev" and by[a]["rb"]["team"] == "Wasatch"
