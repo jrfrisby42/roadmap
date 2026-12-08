@@ -1385,6 +1385,7 @@ def init_team_db(team: str):
             "intakeProjectEmails": {},  # optional per-project notify override {product: email}; falls back to intakeNotifyEmail
             "intakeProjectStatus": {},  # optional per-project DEFAULT STATUS for portal tickets {product: status}; falls back to statusIsDefault
             "intakeTypeAssignees": {},  # INTAKE-ASSIGNEE-1: optional per-Type DEFAULT ASSIGNEE for portal tickets {type: username}
+            "intakeTypeDepartments": {},  # PORTAL-DEPT-TYPES-1: Types offered only to reporters who pick one of these Departments {type: [dept]}
             "intakeDefaultType": "",    # portal Type preselect ("" = none: reporters must choose when several types are offered)
             "intakeDomains": [],   # allowed reporter email domains (empty = allow any)
             "departmentMeta": {k: dict(v) for k, v in _DEFAULT_DEPARTMENT_META.items()},  # DEPT-DEFAULTS-1: seed pill colors (NO emails - per-team routing)
@@ -1514,6 +1515,7 @@ def _migrate_config_keys(team: str):
         "intakeProjectEmails": {},
         "intakeProjectStatus": {},
         "intakeTypeAssignees": {},   # INTAKE-ASSIGNEE-1
+        "intakeTypeDepartments": {},   # PORTAL-DEPT-TYPES-1
         "intakeDefaultType": "",
         "intakeDomains": [],
         "intakeNotifyTeam": False,   # notify the team (in-app + Slack channel) on a new portal ticket
@@ -1553,7 +1555,7 @@ def _migrate_config_keys(team: str):
     # Keys where False/0/empty-string is a valid intentional value - only seed if key is MISSING,
     # never overwrite an existing value even if it's falsy. (assignmentTypes: presence-only so
     # an admin who deletes all types isn't re-seeded on next boot.)
-    presence_only_keys = {"jiraEnabled", "jiraSyncConfig", "richTextEditor", "intakeEnabled", "intakeCombined", "intakeProjects", "intakeTypes", "intakeNotifyEmail", "intakeProjectEmails", "intakeProjectStatus", "intakeTypeAssignees", "intakeDefaultType", "intakeDomains", "intakeNotifyTeam", "intakeAppendTemplate", "departmentMeta", "assignmentTypes", "maintenanceDutyTypeId", "externalRequestCategories", "assethubConnection", "assethubServiceTypeMapping", "enabledViews", "slackNotify", "slaTargets", "digestConfig",
+    presence_only_keys = {"jiraEnabled", "jiraSyncConfig", "richTextEditor", "intakeEnabled", "intakeCombined", "intakeProjects", "intakeTypes", "intakeNotifyEmail", "intakeProjectEmails", "intakeProjectStatus", "intakeTypeAssignees", "intakeTypeDepartments", "intakeDefaultType", "intakeDomains", "intakeNotifyTeam", "intakeAppendTemplate", "departmentMeta", "assignmentTypes", "maintenanceDutyTypeId", "externalRequestCategories", "assethubConnection", "assethubServiceTypeMapping", "enabledViews", "slackNotify", "slaTargets", "digestConfig",
                           "jiraPullFloor", "jiraPullTypes", "jiraAssigneeMap", "jiraPullStatusMap", "jiraSprintBoardId"}
 
     with db(team) as c:
@@ -2168,12 +2170,106 @@ def _intake_label(team: str) -> str:
         return team
     return team.upper() if len(team) <= 3 else (team[:1].upper() + team[1:])
 
-def _intake_types(team: str) -> list:
-    allow = _cfg_val(team, "intakeTypes", []) or []
+def _intake_type_names(team: str) -> list:
     names = [(t.get("name") if isinstance(t, dict) else t)
              for t in (_cfg_val(team, "types", []) or [])]
-    names = [n for n in names if n]
-    return [n for n in names if n in allow] if allow else names
+    return [n for n in names if n]
+
+def _intake_type_depts(team: str) -> dict:
+    """PORTAL-DEPT-TYPES-1: {type: [department]} for portal Types limited to reporters who pick one of those
+    Departments (e.g. IT's Onboarding/Offboarding for Human Resources). Any Type listed with a department is
+    limited, even if every name on it went stale: a renamed department leaves the Type offered to nobody,
+    never to everyone."""
+    raw = _cfg_val(team, "intakeTypeDepartments", {}) or {}
+    out = {}
+    if isinstance(raw, dict):
+        for t, ds in raw.items():
+            ds = [str(d) for d in (ds if isinstance(ds, list) else []) if str(d).strip()]
+            if ds:
+                out[str(t)] = ds
+    return out
+
+def _intake_types(team: str, dept: str = "") -> list:
+    """Types the portal offers (Org Type order): the ones ticked in intakeTypes (empty = all), less the ones
+    limited to departments, unless `dept` (the Department the reporter picked) is one of theirs.
+    PORTAL-DEPT-TYPES-1: the Department is self-chosen, so this sorts request types; it verifies no one."""
+    allow = _cfg_val(team, "intakeTypes", []) or []
+    only = _intake_type_depts(team)
+    known = set(_intake_departments(team)) if (dept and only) else set()
+    out = []
+    for n in _intake_type_names(team):
+        if allow and n not in allow:
+            continue
+        if n in only and not (dept in known and dept in only[n]):
+            continue
+        out.append(n)
+    return out
+
+# PORTAL-QUESTIONS-1: a Type can ask its own questions on the portal (types[i].portalQuestions, edited in
+# Admin > Types > Template). The answers become a labelled block at the top of the ticket's description,
+# not item fields, so they show wherever the description does (item page, Jira, emails, /ticket).
+_PQ_KINDS = ("text", "long", "date", "pick", "yesno")
+
+def _intake_type_questions(team: str, type_name: str) -> list:
+    """The cleaned portal questions on a Type (by name): [{id, label, kind, required, help, options?}]."""
+    if not type_name:
+        return []
+    raw = []
+    for t in (_cfg_val(team, "types", []) or []):
+        if isinstance(t, dict) and t.get("name") == type_name:
+            raw = t.get("portalQuestions") if isinstance(t.get("portalQuestions"), list) else []
+            break
+    out = []
+    for q in raw:
+        if not isinstance(q, dict):
+            continue
+        qid = str(q.get("id") or "").strip()[:40]
+        label = str(q.get("label") or "").strip()[:120]
+        if not qid or not label:
+            continue
+        kind = q.get("kind") if q.get("kind") in _PQ_KINDS else "text"
+        item = {"id": qid, "label": label, "kind": kind, "required": bool(q.get("required")),
+                "help": str(q.get("help") or "").strip()[:200]}
+        if kind == "pick":
+            opts = [str(o).strip()[:120] for o in (q.get("options") or []) if str(o).strip()][:30]
+            if not opts:
+                continue                          # a pick-one with no options cannot be answered
+            item["options"] = opts
+        out.append(item)
+    return out[:25]
+
+def _intake_answers_html(questions: list, answers) -> str:
+    """The answers as escaped '<p><strong>Label:</strong> value</p>' lines, in question order. Raises 422 for
+    a missing required answer, a bad date, or a pick that is not one of the options. Unknown ids are ignored."""
+    answers = answers if isinstance(answers, dict) else {}
+    lines = []
+    for q in questions:
+        v = answers.get(q["id"])
+        kind = q["kind"]
+        if kind == "yesno":
+            s = str(v).strip().lower() if v is not None else ""
+            val = "Yes" if s in ("yes", "true", "1") else ("No" if s in ("no", "false", "0") else "")
+        else:
+            val = _strip_tags(str(v) if v is not None else "").strip()
+            if kind == "text":
+                val = " ".join(val.split())[:200]
+            elif kind == "long":
+                val = val.replace("\r\n", "\n").replace("\r", "\n")[:5000]
+            elif kind == "date" and val:
+                try:
+                    d = date.fromisoformat(val[:10])
+                except ValueError:
+                    raise HTTPException(422, f'"{q["label"]}" needs a valid date.')
+                val = f"{d.strftime('%b')} {d.day}, {d.year}"
+            elif kind == "pick" and val and val not in q["options"]:
+                raise HTTPException(422, f'Please pick one of the choices for "{q["label"]}".')
+        if not val:
+            if q["required"]:
+                raise HTTPException(422, f'"{q["label"]}" is required.')
+            continue
+        lines.append(f"<p><strong>{html.escape(q['label'])}:</strong> "
+                     f"{html.escape(val).replace(chr(10), '<br>')}</p>")
+    return "".join(lines)
 
 def _intake_default_type(team: str) -> str:
     """The admin-chosen portal Type preselect - honored only while still offered
@@ -2395,9 +2491,24 @@ def intake_team_config(team: str):
     team = re.sub(r"[^a-z0-9]", "", (team or "").lower())
     if not team or not valid_team(team) or not _intake_open(team):
         raise HTTPException(404, "This team is not accepting portal submissions.")
-    return {"team": team, "name": _intake_label(team), "types": _intake_types(team),
+    everyone = _intake_types(team)
+    depts = _intake_departments(team)
+    # PORTAL-DEPT-TYPES-1: the extra Types each Department adds to the list when a reporter picks it.
+    dept_types = {}
+    if _intake_type_depts(team):
+        for d in depts:
+            extra = [t for t in _intake_types(team, d) if t not in everyone]
+            if extra:
+                dept_types[d] = extra
+    questions = {}                                # PORTAL-QUESTIONS-1, per offered Type
+    for t in everyone + sorted({x for v in dept_types.values() for x in v}):
+        qs = _intake_type_questions(team, t)
+        if qs:
+            questions[t] = qs
+    return {"team": team, "name": _intake_label(team), "types": everyone,
             "defaultType": _intake_default_type(team),
-            "departments": _intake_departments(team), "projects": _intake_projects(team)}
+            "departments": depts, "projects": _intake_projects(team),
+            "deptTypes": dept_types, "questions": questions}
 
 def _promote_intake_attachments(team: str, pid: int, atts: list):
     """Copy-on-submit (INTAKE-PROMOTE-1): copy each intake/{team}/ attachment to items/{pid}/ so the
@@ -2483,7 +2594,7 @@ def intake_submit(team: str, body: dict = Body(...), request: FRequest = None):
         raise HTTPException(422, "That option is not available.")
     # Department: keep only a value the team actually defines.
     departments = [dept] if dept and dept in _intake_departments(team) else []
-    allowed = _intake_types(team)
+    allowed = _intake_types(team, departments[0] if departments else "")   # PORTAL-DEPT-TYPES-1
     if not ttype:
         # Blank type: use the admin-chosen preselect, or the only offered type. With
         # several types and no default, the reporter MUST choose - the old behavior
@@ -2491,8 +2602,17 @@ def intake_submit(team: str, body: dict = Body(...), request: FRequest = None):
         ttype = _intake_default_type(team) or (allowed[0] if len(allowed) == 1 else "")
         if not ttype and allowed:
             raise HTTPException(422, "Please choose a type for this ticket.")
-    elif allowed and ttype not in allowed:
+    elif ttype not in allowed and (allowed or _intake_type_names(team)):
+        # PORTAL-DEPT-TYPES-1: also when nothing is offered (every Type limited to departments, none picked),
+        # so a department-only Type can never be posted without its department.
         raise HTTPException(422, "Unknown type for this team.")
+    # PORTAL-QUESTIONS-1: the Type's answers go at the top of the description, the reporter's Details below.
+    # Checked here, before anything is stored, so a missing required answer creates nothing.
+    _pq = _intake_type_questions(team, ttype)
+    if _pq:
+        _ans = _intake_answers_html(_pq, body.get("answers"))
+        if _ans:
+            desc = _ans + (f"<p>{desc}</p>" if desc else "")
     # Attachments: accept only records whose key sits under THIS team's intake
     # prefix (uploaded via the presign endpoint below) - never let a client record
     # an arbitrary S3 key. Capped at 10; size clamped to the public limit.
@@ -3161,14 +3281,15 @@ _INTAKE_PAGE = """<!doctype html><html lang="en"><head>
   <form id="form" onsubmit="return submitForm(event)">
     <div class="msg" id="msg"></div>
     <div><label class="req">What is this about?</label><select id="project"><option value="">Loading…</option></select></div>
+    <div id="deptWrap" style="display:none"><label>Department</label><select id="dept"><option value="">-</option></select></div>
     <div class="row">
       <div><label>Type</label><select id="type"><option value="">-</option></select></div>
       <div><label>Priority</label><select id="priority">
         <option value="2">High</option><option value="3" selected>Medium</option><option value="4">Low</option>
       </select></div>
     </div>
-    <div id="deptWrap" style="display:none"><label>Department</label><select id="dept"><option value="">-</option></select></div>
     <div><label class="req">Summary</label><input id="title" maxlength="200" placeholder="Short summary of the request or issue" required></div>
+    <div id="qWrap" style="display:none;flex-direction:column;gap:14px"></div>
     <div><label>Details</label><textarea id="desc" maxlength="5000" placeholder="What happened? What do you need? Steps, links, etc."></textarea></div>
     <div><label>Attachments <span style="font-weight:400;text-transform:none;letter-spacing:0;color:var(--mut)">- screenshots, PDFs (optional, up to 10)</span></label>
       <input id="files" type="file" multiple accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv,.xlsx,.xls,.csv" style="font-size:13px;padding:6px 0;border:none">
@@ -3203,7 +3324,37 @@ var qs=new URLSearchParams(location.search), $=function(s){return document.query
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
 function showErr(m){var e=$('#msg');e.textContent=m;e.className='msg err'}
 function clearErr(){$('#msg').className='msg'}
-var _projects=[], _selTeam='', _selProduct='';
+var _projects=[], _selTeam='', _selProduct='', _cfg=null;
+// PORTAL-DEPT-TYPES-1: the Type list = the Types offered to everyone + the ones the picked Department adds.
+function renderTypes(){
+  var ts=$('#type'), d=_cfg||{}, cur=ts.value, dp=$('#dept')?$('#dept').value:'';
+  var tps=(d.types||[]).concat(((d.deptTypes||{})[dp])||[]);
+  // Placeholder-first: with several types and no admin default, the reporter must
+  // actively choose (a preselected first type silently misallocated tickets).
+  ts.innerHTML='<option value="">- Choose a type -</option>'+tps.map(function(t){return '<option value="'+esc(t)+'">'+esc(t)+'</option>'}).join('');
+  if(cur && tps.indexOf(cur)>=0) ts.value=cur;
+  else ts.value = (d.defaultType && tps.indexOf(d.defaultType)>=0) ? d.defaultType : (tps.length===1 ? tps[0] : '');
+  renderQuestions();
+}
+// PORTAL-QUESTIONS-1: the picked Type's own questions, between Summary and Details. Typed answers are kept
+// (by question id) when the list redraws.
+function renderQuestions(){
+  var w=$('#qWrap'), list=((_cfg||{}).questions||{})[$('#type').value]||[], keep={};
+  Array.prototype.forEach.call(w.querySelectorAll('[data-q]'),function(el){ keep[el.getAttribute('data-q')]=el.value; });
+  if(!list.length){ w.style.display='none'; w.innerHTML=''; return; }
+  w.style.display='flex';
+  w.innerHTML=list.map(function(q,i){
+    var id='pq'+i, a=' id="'+id+'" data-q="'+esc(q.id)+'"', ctl;
+    if(q.kind==='long') ctl='<textarea'+a+' maxlength="5000" style="min-height:70px"></textarea>';
+    else if(q.kind==='date') ctl='<input type="date"'+a+'>';
+    else if(q.kind==='pick') ctl='<select'+a+'><option value="">-</option>'+(q.options||[]).map(function(o){return '<option value="'+esc(o)+'">'+esc(o)+'</option>'}).join('')+'</select>';
+    else if(q.kind==='yesno') ctl='<select'+a+'><option value="">-</option><option value="yes">Yes</option><option value="no">No</option></select>';
+    else ctl='<input'+a+' maxlength="200">';
+    return '<div><label for="'+id+'"'+(q.required?' class="req"':'')+'>'+esc(q.label)+'</label>'+ctl
+      +(q.help?'<div style="font-size:12px;color:var(--mut);margin-top:3px">'+esc(q.help)+'</div>':'')+'</div>';
+  }).join('');
+  Array.prototype.forEach.call(w.querySelectorAll('[data-q]'),function(el){ var k=el.getAttribute('data-q'); if(keep[k]!=null) el.value=keep[k]; });
+}
 async function loadProjects(){
   try{
     // PORTAL-SCOPE-1: forward the page's team param so the SERVER scopes the list (fail-closed).
@@ -3234,19 +3385,18 @@ async function selectProject(idx){
   _selTeam=p.team; _selProduct=p.product;
   var ts=$('#type'); ts.innerHTML='<option value="">Loading…</option>';
   try{ var d=await (await fetch('/api/intake/config/'+encodeURIComponent(p.team))).json();
-    var tps=d.types||[];
-    // Placeholder-first: with several types and no admin default, the reporter must
-    // actively choose (a preselected first type silently misallocated tickets).
-    ts.innerHTML='<option value="">- Choose a type -</option>'+tps.map(function(t){return '<option value="'+esc(t)+'">'+esc(t)+'</option>'}).join('');
-    ts.value = (d.defaultType && tps.indexOf(d.defaultType)>=0) ? d.defaultType : (tps.length===1 ? tps[0] : '');
-    var qt=qs.get('type'); if(qt && tps.indexOf(qt)>=0) ts.value=qt;
+    _cfg=d; ts.innerHTML='';
     var depts=d.departments||[], dw=$('#deptWrap'), ds=$('#dept');
     if(depts.length){ dw.style.display=''; ds.innerHTML='<option value="">-</option>'+depts.map(function(x){return '<option value="'+esc(x)+'">'+esc(x)+'</option>'}).join('');
       var qd=qs.get('dept'); if(qd && depts.indexOf(qd)>=0) ds.value=qd;
     } else { dw.style.display='none'; ds.innerHTML='<option value="">-</option>'; }
-  }catch(e){ ts.innerHTML='<option value="">-</option>'; $('#deptWrap').style.display='none'; }
+    renderTypes();                                  // after the Department, which can add Types
+    var qt=qs.get('type'); if(qt && [].some.call(ts.options,function(o){return o.value===qt})){ ts.value=qt; renderQuestions(); }
+  }catch(e){ _cfg=null; ts.innerHTML='<option value="">-</option>'; $('#deptWrap').style.display='none'; renderQuestions(); }
 }
 $('#project').addEventListener('change',function(e){ selectProject(+e.target.value); });
+$('#dept').addEventListener('change',renderTypes);
+$('#type').addEventListener('change',renderQuestions);
 var _atts=[];
 function renderAtts(){
   $('#attList').innerHTML=_atts.map(function(a,i){return '<div style="display:flex;align-items:center;gap:8px;font-size:12px;background:#f4f6f9;border:1px solid var(--bd);border-radius:6px;padding:5px 9px"><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(a.name)+'</span><button type="button" class="attrm" data-i="'+i+'" style="background:none;border:none;color:#a5281c;cursor:pointer;font-weight:700;padding:0;font-size:14px">&times;</button></div>';}).join('');
@@ -3318,10 +3468,16 @@ async function submitForm(ev){
   ev.preventDefault(); clearErr();
   var team=_selTeam; if(!team){ showErr('Please choose a project.'); return false; }
   if($('#type').options.length>1 && !$('#type').value){ showErr('Please choose a type for your ticket.'); return false; }
+  var answers={}, missing='';                       // PORTAL-QUESTIONS-1
+  (((_cfg||{}).questions||{})[$('#type').value]||[]).forEach(function(q){
+    var el=[].filter.call(document.querySelectorAll('#qWrap [data-q]'),function(x){return x.getAttribute('data-q')===q.id})[0], v=el?el.value.trim():'';
+    if(v) answers[q.id]=v; else if(q.required && !missing) missing=q.label;
+  });
+  if(missing){ showErr('Please fill in "'+missing+'".'); return false; }
   var cf=document.querySelector('[name="cf-turnstile-response"]');   // present only when Turnstile is enabled
   if(cf && !cf.value){ showErr('Please complete the verification below.'); return false; }
   var btn=$('#submitBtn'); btn.disabled=true;
-  var payload={title:$('#title').value,description:$('#desc').value,type:$('#type').value,priority:$('#priority').value,product:_selProduct,department:($('#dept')?$('#dept').value:''),email:$('#email').value,name:$('#name').value,attachments:_atts,turnstileToken:(cf&&cf.value)||''};
+  var payload={title:$('#title').value,description:$('#desc').value,type:$('#type').value,priority:$('#priority').value,product:_selProduct,department:($('#dept')?$('#dept').value:''),email:$('#email').value,name:$('#name').value,attachments:_atts,answers:answers,turnstileToken:(cf&&cf.value)||''};
   try{
     var r=await fetch('/api/intake/'+encodeURIComponent(team),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     var d=await r.json().catch(function(){return {}});
@@ -4623,6 +4779,7 @@ def get_all(auth: dict = Depends(require_auth)):
             "intakeProjectEmails": cfg_map.get("intakeProjectEmails", {}),
             "intakeProjectStatus": cfg_map.get("intakeProjectStatus", {}),
             "intakeTypeAssignees": cfg_map.get("intakeTypeAssignees", {}),   # INTAKE-ASSIGNEE-1
+            "intakeTypeDepartments": cfg_map.get("intakeTypeDepartments", {}),   # PORTAL-DEPT-TYPES-1
             "intakeDefaultType": cfg_map.get("intakeDefaultType", ""),
             "intakeNotifyTeam": bool(cfg_map.get("intakeNotifyTeam", False)),
             "intakeAppendTemplate": bool(cfg_map.get("intakeAppendTemplate", False)),   # INTAKE-TEMPLATE-1
@@ -6929,7 +7086,7 @@ VALID_KEYS = {"developers","statuses","delayReasons","products","users","types",
               "jiraProjectMapping","jiraStatusMapping","jiraTypeMapping",
               "jiraSyncConfig","jiraEnabled","statusIsReleased","statusIsApproved","statusIsTesting","statusIsBlocked",
               "statusIsOffFlow","statusIsWaiting","statusIsParked",
-              "richTextEditor","intakeEnabled","intakeProjects","intakeTypes","intakeNotifyEmail","intakeProjectEmails","intakeProjectStatus","intakeTypeAssignees","intakeDefaultType","intakeDomains","intakeNotifyTeam","intakeAppendTemplate","intakeCombined","departmentMeta","maintenanceDutyTypeId",
+              "richTextEditor","intakeEnabled","intakeProjects","intakeTypes","intakeNotifyEmail","intakeProjectEmails","intakeProjectStatus","intakeTypeAssignees","intakeTypeDepartments","intakeDefaultType","intakeDomains","intakeNotifyTeam","intakeAppendTemplate","intakeCombined","departmentMeta","maintenanceDutyTypeId",
               "externalRequestCategories","assethubConnection","assethubServiceTypeMapping","enabledViews",
               "slackNotify","slaTargets","digestConfig",
               # JIRA-PULL-1 Stage 1: admin-editable on the Jira admin screen. jiraPullFloor is deliberately

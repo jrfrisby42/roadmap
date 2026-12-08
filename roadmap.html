@@ -2879,7 +2879,7 @@ html.frz-boot body > *:not(#loginWall):not(#pwResetWall):not(#loadingOverlay):no
             <div style="font-size:11px;color:var(--muted);margin:-4px 0 2px">When off, this team is left off the shared <b>/report</b> list, but its own link above keeps working and it stays available as a transfer target.</div>
             <div style="font-size:12px;font-weight:700;color:var(--text);margin:8px 0 6px">Spaces offered in the portal <span style="font-weight:400;color:var(--muted)">(none checked = all; optional per-space email overrides the Organization address for that space's tickets)</span></div>
             <div id="tsIntakeProjects" style="display:flex;flex-direction:column;gap:6px;max-width:520px"></div>
-            <div style="font-size:12px;font-weight:700;color:var(--text);margin:12px 0 6px">Types offered in the portal <span style="font-weight:400;color:var(--muted)">(none checked = all; an optional default assignee is set on new tickets of that type)</span></div>
+            <div style="font-size:12px;font-weight:700;color:var(--text);margin:12px 0 6px">Types offered in the portal <span style="font-weight:400;color:var(--muted)">(none checked = all; an optional default assignee is set on new tickets of that type; limit a type to departments to show it only to reporters who pick one of them)</span></div>
             <div id="tsIntakeTypes" style="display:flex;flex-direction:column;gap:6px;max-width:520px"></div>
             <div style="margin:10px 0 4px;display:flex;align-items:center;gap:8px">
               <span style="font-size:12px;font-weight:700;color:var(--text)">Default type</span>
@@ -3771,6 +3771,7 @@ let intakeTypes = [];           // which item Types the portal offers (empty = a
 let intakeProjectEmails = {};   // optional per-Project notify email override {product: email}; falls back to intakeNotifyEmail. (config)
 let intakeProjectStatus = {};   // optional per-Project DEFAULT STATUS for portal tickets {product: status}; falls back to the team default. (config)
 let intakeTypeAssignees = {};   // INTAKE-ASSIGNEE-1: optional per-Type DEFAULT ASSIGNEE for portal tickets {type: username}. (config)
+let intakeTypeDepartments = {}; // PORTAL-DEPT-TYPES-1: portal Types shown only to reporters who pick one of these Departments {type: [dept]}. (config)
 let intakeDefaultType = '';     // portal Type preselect ('' = none: reporters must choose when several types are offered). (config)
 let intakeDomains = [];         // allowed reporter email domains for the portal (empty = allow any). (config)
 let intakeNotifyTeam = false;   // notify the team (in-app + Slack channel) on a new portal ticket. (config)
@@ -10309,6 +10310,7 @@ document.getElementById('importFileInput')?.addEventListener('change', e=>{
       if(data.intakeProjectEmails && typeof data.intakeProjectEmails === 'object') intakeProjectEmails = data.intakeProjectEmails;
       if(data.intakeProjectStatus && typeof data.intakeProjectStatus === 'object') intakeProjectStatus = data.intakeProjectStatus;
       if(data.intakeTypeAssignees && typeof data.intakeTypeAssignees === 'object') intakeTypeAssignees = data.intakeTypeAssignees;
+      if(data.intakeTypeDepartments && typeof data.intakeTypeDepartments === 'object') intakeTypeDepartments = data.intakeTypeDepartments;
       if(typeof data.intakeDefaultType === 'string') intakeDefaultType = data.intakeDefaultType;
       if(Array.isArray(data.intakeDomains)) intakeDomains = data.intakeDomains;
       if(data.productIgnoreConflicts) productIgnoreConflicts = data.productIgnoreConflicts;
@@ -11284,7 +11286,7 @@ function renderTypeList(){
         <input type="checkbox" onchange="toggleTypeMaintenance(${i},this.checked)" ${t.maintenance?'checked':''} style="accent-color:var(--accent);cursor:pointer">
         Maintenance
       </label>
-      <button type="button" onclick="openTypeTemplate(${i}, this)" title="Description template pre-filled into NEW items of this type" style="display:flex;align-items:center;gap:4px;font-size:11px;font-weight:700;color:${((t.template&&t.template.trim())||(Array.isArray(t.checklist)&&t.checklist.length))?'var(--accent)':'var(--muted)'};background:none;border:1px solid var(--border);border-radius:5px;padding:3px 8px;cursor:pointer;flex-shrink:0">Template${(t.template&&t.template.trim())?' •':''}</button>
+      <button type="button" onclick="openTypeTemplate(${i}, this)" title="Description template pre-filled into NEW items of this type" style="display:flex;align-items:center;gap:4px;font-size:11px;font-weight:700;color:${((t.template&&t.template.trim())||(Array.isArray(t.checklist)&&t.checklist.length)||(Array.isArray(t.portalQuestions)&&t.portalQuestions.length))?'var(--accent)':'var(--muted)'};background:none;border:1px solid var(--border);border-radius:5px;padding:3px 8px;cursor:pointer;flex-shrink:0">Template${(t.template&&t.template.trim())?' •':''}</button>
       ${delBtn}
     </div>`;
   }).join('');
@@ -11313,6 +11315,7 @@ function openTypeTemplate(i, btn){
     +(useRte ? '<div class="type-tmpl-host"></div>' : '')
     +'<textarea class="type-tmpl-ta" style="width:100%;min-height:96px;box-sizing:border-box;font-family:\'Lato\',sans-serif;font-size:13px;line-height:1.5;padding:8px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text);resize:vertical'+(useRte?';display:none':'')+'" placeholder="Measurements:&#10;Hierarchy:&#10;OneDrive Links:&#10;Project Type:"></textarea>'
     +'<div class="cl-tmpl"><div class="cl-tmpl-hd">Checklist steps</div><div class="cl-tmpl-note">Added as an unticked checklist on <b>new</b> '+esc(t.name)+' items. Each item keeps its own copy, so editing these does not change items that already exist. Mark a step <b>Optional</b> when it does not always apply (a temp, for example): it still comes in, is not counted, and can be removed on the new item.</div><div class="cl-tmpl-host"></div></div>'
+    +'<div class="cl-tmpl"><div class="cl-tmpl-hd">Portal questions</div><div class="cl-tmpl-note">Asked on the ticket portal when a reporter picks <b>'+esc(t.name)+'</b>. The answers go at the top of the ticket\'s description, above what the reporter writes in Details. Changing them does not touch tickets already submitted.</div><div class="pq-host"></div></div>'
     +'<div style="margin-top:6px;display:flex;gap:6px"><button type="button" class="tmpl-save primary" style="background:var(--accent);color:#fff;border:none;padding:5px 14px;border-radius:5px;font-family:\'Lato\',sans-serif;font-weight:700;font-size:12px;cursor:pointer">Save</button>'
     +'<button type="button" class="tmpl-cancel" style="background:none;border:1px solid var(--border);color:var(--muted);padding:5px 12px;border-radius:5px;font-size:12px;cursor:pointer">Cancel</button></div>';
   row.parentNode.insertBefore(panel, row.nextSibling);
@@ -11321,6 +11324,8 @@ function openTypeTemplate(i, btn){
   if(useRte){ window._frzMountTemplateEditor(hostEl, _frzTemplateToHTML(t.template||'')); }
   var clHost = panel.querySelector('.cl-tmpl-host');   // CHECKLIST-1
   checklistDraftMount(clHost, Array.isArray(t.checklist) ? t.checklist : [], { optionToggle: true });
+  var pqHost = panel.querySelector('.pq-host');   // PORTAL-QUESTIONS-1
+  _pqMount(pqHost, t.portalQuestions);
   panel.querySelector('.tmpl-save').addEventListener('click', function(){
     var val;
     var ed = hostEl && hostEl._frzEd;
@@ -11330,18 +11335,77 @@ function openTypeTemplate(i, btn){
     } else {
       val = panel.querySelector('.type-tmpl-ta').value;         // fallback (rte off, or editor not mounted yet)
     }
-    setTypeTemplate(i, val, (clHost && typeof clHost._clSteps==='function') ? clHost._clSteps() : undefined);
+    setTypeTemplate(i, val, (clHost && typeof clHost._clSteps==='function') ? clHost._clSteps() : undefined, pqHost._pqList());
   });
   panel.querySelector('.tmpl-cancel').addEventListener('click', function(){ if(hostEl&&hostEl._frzEd){ try{ hostEl._frzEd.destroy(); }catch(e){} } panel.remove(); });
   if(!useRte) panel.querySelector('.type-tmpl-ta').focus();
 }
-function setTypeTemplate(i, val, steps){
+function setTypeTemplate(i, val, steps, qs){
   if(!isAdmin) return;
+  if(Array.isArray(qs)){ if(qs.length) types[i].portalQuestions = qs; else delete types[i].portalQuestions; }   // PORTAL-QUESTIONS-1
   var v=(val||'').replace(/\r\n/g,'\n');
   if(v.trim()) types[i].template=v; else delete types[i].template;   // empty = absent (default: no template)
   // CHECKLIST-1; CHECKLIST-OPTIONAL-1: a required step stays a plain string, an optional one is {text, optional:true}
   if(Array.isArray(steps)){ if(steps.length) types[i].checklist = steps.slice(0, 50).map(x => (x && typeof x==='object') ? (x.optional ? { text: x.text, optional: true } : x.text) : x); else delete types[i].checklist; }
   saveConfig('types', types); renderTypeList(); populateTypeSelect();
+}
+
+// PORTAL-QUESTIONS-1: the portal questions editor in a Type's Template panel. Each question: label, kind
+// (short text / long text / date / pick one / yes-no), Required, help text, and choices for a pick-one.
+// host._pqList() returns the cleaned list for types[i].portalQuestions; ids stay stable across edits.
+var _PQ_KINDS = [['text','Short text'],['long','Long text'],['date','Date'],['pick','Pick one'],['yesno','Yes / No']];
+function _pqId(){ return 'q' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
+function _pqMount(host, list){
+  var rows = (Array.isArray(list) ? list : []).map(function(q){
+    return { id: q.id || _pqId(), label: q.label || '', kind: q.kind || 'text', required: !!q.required,
+             help: q.help || '', options: (q.options || []).join(', ') };
+  });
+  var inp = 'padding:5px 8px;font-size:12px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text);min-width:0';
+  var ib = 'background:none;border:1px solid var(--border);border-radius:5px;color:var(--muted);cursor:pointer;font-size:12px;padding:3px 7px';
+  function sync(){
+    host.querySelectorAll('.pq-row').forEach(function(r){
+      var q = rows[+r.getAttribute('data-k')]; if(!q) return;
+      q.label = r.querySelector('.pq-label').value; q.kind = r.querySelector('.pq-kind').value;
+      q.required = r.querySelector('.pq-req').checked; q.help = r.querySelector('.pq-help').value;
+      q.options = r.querySelector('.pq-opts').value;
+    });
+  }
+  function draw(){
+    host.innerHTML = rows.map(function(q, k){
+      return '<div class="pq-row" data-k="'+k+'" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:7px 0;border-top:1px solid var(--border)">'
+        + '<input class="pq-label" maxlength="120" placeholder="Question, e.g. Start date" value="'+escA(q.label)+'" style="'+inp+';flex:1 1 200px">'
+        + '<select class="pq-kind" style="'+inp+'">'+_PQ_KINDS.map(function(o){ return '<option value="'+o[0]+'"'+(q.kind===o[0]?' selected':'')+'>'+o[1]+'</option>'; }).join('')+'</select>'
+        + '<label style="display:flex;align-items:center;gap:4px;font-size:11px;font-weight:700;color:var(--muted);cursor:pointer"><input type="checkbox" class="pq-req"'+(q.required?' checked':'')+' style="accent-color:var(--accent)"> Required</label>'
+        + '<button type="button" class="pq-up" title="Move up" aria-label="Move up" style="'+ib+'"'+(k===0?' disabled':'')+'>&#8593;</button>'
+        + '<button type="button" class="pq-dn" title="Move down" aria-label="Move down" style="'+ib+'"'+(k===rows.length-1?' disabled':'')+'>&#8595;</button>'
+        + '<button type="button" class="pq-del" title="Remove this question" aria-label="Remove this question" style="'+ib+'">&#10005;</button>'
+        + '<input class="pq-opts" maxlength="1000" placeholder="Choices, separated by commas" value="'+escA(q.options)+'" style="'+inp+';flex:1 1 100%'+(q.kind==='pick'?'':';display:none')+'">'
+        + '<input class="pq-help" maxlength="200" placeholder="Help text under the field (optional)" value="'+escA(q.help)+'" style="'+inp+';flex:1 1 100%">'
+        + '</div>';
+    }).join('')
+    + '<button type="button" class="pq-add" style="margin-top:6px;'+ib+';color:var(--accent);font-weight:700">+ Add a question</button>';
+    host.querySelectorAll('.pq-row').forEach(function(r){
+      var k = +r.getAttribute('data-k');
+      r.querySelector('.pq-kind').onchange = function(){ sync(); draw(); };
+      r.querySelector('.pq-up').onclick = function(){ sync(); if(k>0){ var x=rows[k-1]; rows[k-1]=rows[k]; rows[k]=x; } draw(); };
+      r.querySelector('.pq-dn').onclick = function(){ sync(); if(k<rows.length-1){ var x=rows[k+1]; rows[k+1]=rows[k]; rows[k]=x; } draw(); };
+      r.querySelector('.pq-del').onclick = function(){ sync(); rows.splice(k, 1); draw(); };
+    });
+    host.querySelector('.pq-add').onclick = function(){
+      sync(); rows.push({ id: _pqId(), label: '', kind: 'text', required: false, help: '', options: '' }); draw();
+      var ls = host.querySelectorAll('.pq-label'); if(ls.length) ls[ls.length-1].focus();
+    };
+  }
+  host._pqList = function(){
+    sync();
+    return rows.filter(function(q){ return q.label.trim(); }).slice(0, 25).map(function(q){
+      var o = { id: q.id, label: q.label.trim().slice(0, 120), kind: q.kind, required: !!q.required };
+      if(q.help.trim()) o.help = q.help.trim().slice(0, 200);
+      if(q.kind === 'pick') o.options = q.options.split(',').map(function(s){ return s.trim(); }).filter(Boolean).slice(0, 30);
+      return o;
+    });
+  };
+  draw();
 }
 
 function toggleStatusIgnore(i, val){
@@ -21139,8 +21203,17 @@ function renderIntakePortalSettings(){
     // assigned bells admins + that person instead of every editor. Same user list as the in-app pickers.
     const _ua = (users||[]).filter(u => u && u.username)
       .map(u => ({u: u.username, n: displayName(u.username)})).sort((a,b) => a.n.localeCompare(b.n));
+    const _dl = (departments||[]).filter(Boolean);   // PORTAL-DEPT-TYPES-1
     typesWrap.innerHTML = allNames.length ? allNames.map(n => {
       const cur = intakeTypeAssignees[n] || '';
+      const dsel = Array.isArray(intakeTypeDepartments[n]) ? intakeTypeDepartments[n] : [];
+      const dall = _dl.concat(dsel.filter(x => !_dl.includes(x)));   // a stale name stays listed so it can be cleared
+      const dpick = dall.length ? `<details class="ts-intake-type-depts" data-name="${escA(n)}" style="position:relative;flex:0 1 190px;min-width:0;font-size:12px">
+           <summary title="Who sees this Type on the portal" style="cursor:pointer;list-style:none;padding:5px 8px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(_itdLabel(dsel))} &#9662;</summary>
+           <div style="position:absolute;z-index:20;top:calc(100% + 4px);left:0;min-width:230px;max-height:260px;overflow:auto;background:var(--surface);border:1px solid var(--border);border-radius:8px;box-shadow:0 6px 18px rgba(0,0,0,.14);padding:8px 10px;display:flex;flex-direction:column;gap:6px">
+             <div style="font-size:11px;color:var(--muted);line-height:1.4">Only reporters who pick one of these departments see this Type. None ticked = everyone.</div>
+             ${dall.map(d => `<label style="display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--text)"><input type="checkbox" class="ts-itd-cb" value="${escA(d)}" ${dsel.includes(d)?'checked':''} style="accent-color:var(--accent)"> ${esc(d)}${_dl.includes(d)?'':' <span style="color:var(--muted)">(no longer a department)</span>'}</label>`).join('')}
+           </div></details>` : '';
       const stale = cur && !_ua.some(x => x.u === cur);   // assignee no longer a user: shown so it can be cleared (server ignores it)
       return `<div style="display:flex;align-items:center;gap:8px">
          <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;flex:0 0 auto;min-width:140px"><input type="checkbox" class="ts-intake-type" data-name="${escA(n)}" ${offered.has(n)?'checked':''} style="accent-color:var(--accent)"> ${esc(n)}</label>
@@ -21149,14 +21222,16 @@ function renderIntakePortalSettings(){
            ${_ua.map(x => `<option value="${escA(x.u)}" ${cur===x.u?'selected':''}>${esc(x.n)}</option>`).join('')}
            ${stale ? `<option value="${escA(cur)}" selected>${esc(cur)} (no longer a user)</option>` : ''}
          </select>
+         ${dpick}
        </div>`;
     }).join('') : '<span style="font-size:12px;color:var(--muted)">No Types configured - add some in the Types tab.</span>';
     typesWrap.querySelectorAll('.ts-intake-type').forEach(cb => cb.onchange = _saveIntakeTypes);
+    typesWrap.querySelectorAll('.ts-itd-cb').forEach(cb => cb.onchange = _saveIntakeTypeDepartments);
     typesWrap.querySelectorAll('.ts-intake-type-assignee').forEach(sel => sel.onchange = _saveIntakeTypeAssignees);
   }
   const defTypeSel = document.getElementById('tsIntakeDefType');
   if(defTypeSel){
-    const offeredList = [...offered];
+    const offeredList = [...offered].filter(n => !(intakeTypeDepartments[n]||[]).length);   // a department-only Type is never the preselect
     defTypeSel.innerHTML = '<option value="">None - reporters choose</option>'
       + offeredList.map(n => `<option value="${escA(n)}" ${intakeDefaultType===n?'selected':''}>${esc(n)}</option>`).join('');
     if(intakeDefaultType && !offered.has(intakeDefaultType)) defTypeSel.value = '';   // stale default: show None (server ignores it too)
@@ -21189,6 +21264,22 @@ function _saveIntakeProjects(){
   const checked = [...document.querySelectorAll('.ts-intake-proj')].filter(c=>c.checked).map(c=>c.getAttribute('data-name'));
   intakeProjects = (checked.length === 0 || checked.length === allNames.length) ? [] : checked;
   saveConfig('intakeProjects', intakeProjects);
+}
+// PORTAL-DEPT-TYPES-1: {type: [department]} - the Type shows on the portal only once the reporter picks one of
+// those Departments (self-chosen: it sorts request types, it does not verify anyone). Only set entries stored.
+function _itdLabel(list){
+  return !list.length ? 'All departments' : (list.length === 1 ? 'Only ' + list[0] : 'Only ' + list.length + ' departments');
+}
+function _saveIntakeTypeDepartments(){
+  const map = {};
+  document.querySelectorAll('.ts-intake-type-depts').forEach(dt => {
+    const name = dt.getAttribute('data-name');
+    const picked = [...dt.querySelectorAll('.ts-itd-cb')].filter(c => c.checked).map(c => c.value);
+    if(picked.length) map[name] = picked;
+    const sm = dt.querySelector('summary'); if(sm) sm.innerHTML = esc(_itdLabel(picked)) + ' &#9662;';
+  });
+  intakeTypeDepartments = map;
+  saveConfig('intakeTypeDepartments', intakeTypeDepartments);
 }
 function _saveIntakeTypeAssignees(){
   // INTAKE-ASSIGNEE-1: per-Type default assignee for portal tickets {type: username}; only set entries stored.
@@ -22302,6 +22393,7 @@ async function boot(){
     intakeProjectEmails   = (data.intakeProjectEmails && typeof data.intakeProjectEmails === 'object') ? data.intakeProjectEmails : {}; // per-project override
     intakeProjectStatus   = (data.intakeProjectStatus && typeof data.intakeProjectStatus === 'object') ? data.intakeProjectStatus : {}; // per-project default status
     intakeTypeAssignees   = (data.intakeTypeAssignees && typeof data.intakeTypeAssignees === 'object') ? data.intakeTypeAssignees : {}; // INTAKE-ASSIGNEE-1 per-type default assignee
+    intakeTypeDepartments = (data.intakeTypeDepartments && typeof data.intakeTypeDepartments === 'object') ? data.intakeTypeDepartments : {}; // PORTAL-DEPT-TYPES-1
     intakeDefaultType     = (typeof data.intakeDefaultType === 'string') ? data.intakeDefaultType : ''; // portal Type preselect
     intakeDomains         = Array.isArray(data.intakeDomains) ? data.intakeDomains : [];              // allowed reporter email domains (empty = any)
     departmentMeta        = (data.departmentMeta && typeof data.departmentMeta === 'object') ? data.departmentMeta : {};  // per-dept color + notify emails
