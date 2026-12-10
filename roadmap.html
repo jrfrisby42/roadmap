@@ -7181,8 +7181,10 @@ function _frzUpdateComposerFooterSpace(){
 // items/{pid}/ by the server on create. Held in memory until Save, which sends `pendingAttachments`.
 // Cancel discards (a composer invariant) - the orphaned intake/ objects are reaped by the lifecycle
 // rule; NO server cleanup, NO warning, NO autosave language. Edit mode is unchanged (it uses the
-// item-page attachment path). Paste attaches the file; it never inserts an inline image (that is a
-// later stage). No S3 read is ever made for a pending file (intake/ objects have no authed read path).
+// item-page attachment path). A paste or drop INTO the description puts the image inline (Stage C: it is
+// still a pending attachment, the server repoints its data-att-key on create); a paste anywhere else in
+// the modal attaches the file. No S3 read is ever made for a pending file (no authed read path), so the
+// inline preview is a local blob URL.
 let _frzPendingAtts = [];
 const _FRZ_MAX_ATTACH_BYTES = 50 * 1024 * 1024;   // 50 MB courtesy pre-check (the server's content-length-range POST policy is the real guard). Own constant: the beta block's MAX_ATTACH_BYTES is out of scope here. CAP MIRRORED in two other sites - change all three together: server.py MAX_ATTACH_BYTES (the real guard) + the beta `var MAX_ATTACH_BYTES` (item-page pre-check).
 function _frzResetPendingAtts(){ _frzPendingAtts = []; }
@@ -7225,7 +7227,8 @@ function _frzRenderPendingList(){
     + '</div>').join('');
   list.querySelectorAll('.ca-remove').forEach(b => b.addEventListener('click', () => _frzRemovePendingAtt(+b.getAttribute('data-caidx'))));
 }
-function _frzRemovePendingAtt(i){ if(i>=0 && i<_frzPendingAtts.length){ _frzPendingAtts.splice(i,1); _frzRenderPendingList(); } }
+function _frzRemovePendingAtt(i){ if(i>=0 && i<_frzPendingAtts.length){ const a=_frzPendingAtts.splice(i,1)[0]; _frzRenderPendingList();
+  if(a && a.inline && a.key && typeof window._frzCreateDropImg==='function') window._frzCreateDropImg(a.key); } }   // Stage C: and out of the description
 // ── PRECREATE-LINKS-1: create-mode reference links ───────────────────────────────────────────────
 // {label,url} rows held in memory until Save, which sends `pendingLinks`. The server validates each
 // (shared _normalize_link_fields), drops+reports invalid/over-cap links, and seeds extLinks - a create
@@ -7274,11 +7277,13 @@ function _frzRenderPendingLinks(focusLast){
   list.querySelectorAll('.composer-link-del').forEach(b => b.addEventListener('click', function(){ const i=+this.getAttribute('data-i'); if(i>=0 && i<_frzPendingLinks.length){ _frzPendingLinks.splice(i,1); _frzRenderPendingLinks(); } }));
   if(focusLast){ const urls=list.querySelectorAll('.composer-link-label'); const last=urls[urls.length-1]; if(last){ try{ last.focus(); }catch(_){} } }
 }
-async function _frzUploadDraftAtt(file){
-  if(!file) return;
-  if(_frzPendingAtts.length >= 10){ showToast('You can attach up to 10 files.','error'); return; }
-  if(file.size > _FRZ_MAX_ATTACH_BYTES){ showToast('"'+(file.name||'file')+'" exceeds the 50 MB limit.','error'); return; }
-  const entry = { name: file.name||'file', size: file.size, type: file.type||'application/octet-stream', _uploading: true };
+// Resolves to the finished entry (still in the list) or null. inline=true: the file is an image in the
+// description (Stage C), so removing it from the list also removes the image.
+async function _frzUploadDraftAtt(file, inline){
+  if(!file) return null;
+  if(_frzPendingAtts.length >= 10){ showToast('You can attach up to 10 files.','error'); return null; }
+  if(file.size > _FRZ_MAX_ATTACH_BYTES){ showToast('"'+(file.name||'file')+'" exceeds the 50 MB limit.','error'); return null; }
+  const entry = { name: file.name||'file', size: file.size, type: file.type||'application/octet-stream', _uploading: true, inline: !!inline };
   _frzPendingAtts.push(entry); _frzRenderPendingList();
   try {
     const pre = await API.post('/api/attachments/presign-draft', { filename: entry.name, contentType: entry.type, size: file.size });
@@ -7289,14 +7294,18 @@ async function _frzUploadDraftAtt(file){
     if(!put.ok){ let msg='upload failed ('+put.status+')'; try { const t=await put.text(); if(/EntityTooLarge/i.test(t)) msg='exceeds the 50 MB limit'; } catch(_e){} throw new Error(msg); }
     entry.key = pre.key; entry.token = pre.token; entry.attId = pre.attId; entry.name = pre.name || entry.name; entry._uploading = false;
     _frzRenderPendingList();
+    return _frzPendingAtts.indexOf(entry) > -1 ? entry : null;   // removed mid-upload -> nothing to insert
   } catch(e){
     const i = _frzPendingAtts.indexOf(entry); if(i>-1) _frzPendingAtts.splice(i,1);
     _frzRenderPendingList(); showToast('Upload failed: '+((e&&e.message)||''),'error');
+    return null;
   }
 }
 // One document-level paste listener: in CREATE mode with the modal open, a pasted FILE (screenshot)
-// attaches. Text pastes and edit mode are untouched; inline description images are a later stage.
+// attaches. Text pastes and edit mode are untouched. A paste the description editor took inline
+// (Stage C, marked e._frzInline) is skipped so the image is not uploaded twice.
 document.addEventListener('paste', e => {
+  if(e._frzInline) return;
   const mb = document.getElementById('modalBg');
   if(!mb || !mb.classList.contains('open')) return;
   if(typeof editingId !== 'undefined' && editingId) return;   // create mode only
@@ -35982,6 +35991,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
   // data-att-key persists immediately; the comment composer passes nothing - the image
   // stays in the composer until the comment is posted).
   function _frzInsertImage(file, ed, afterInsert, item){
+    if(ed && ed._frzDraftImg){ ed._frzDraftImg(file); return; }      // PRECREATE-ATTACH-1 Stage C: create mode (no item yet)
     var p=item||_frzCurItem(); ed=ed||_curEd; if(!p || !ed) return;   // item: explicit target (e.g. the modal's project, not the open item page)
     uploadAttachment(p, file).then(function(rec){
       if(!rec) return;
@@ -36127,10 +36137,10 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
     }).catch(function(){});
   }
   // CREATE-EDITOR-1: mount the rich editor in CREATE mode (id==null). Same machinery as
-  // frzMountModalNotes minus everything that needs a stored item: no `p`, the create toolbar (no image
-  // button - not rendered), image paste/drop SWALLOWED (no _frzInsertImage, no half-upload; the composer's
-  // document-level paste listener still attaches a pasted screenshot to the Attachments zone), and no
-  // _frzRehydrateEditorImages (a create item has no stored inline images). _sync mirrors the sanitized
+  // frzMountModalNotes minus everything that needs a stored item: no `p`, no _frzRehydrateEditorImages.
+  // PRECREATE-ATTACH-1 Stage C: images (toolbar button, paste, drop) go up through the create-mode draft
+  // upload (_frzUploadDraftAtt, so they also list under Attachments) and are inserted inline with a local
+  // blob preview and their intake/ data-att-key; the server repoints the key on create. _sync mirrors the sanitized
   // editor HTML into the hidden #fDesc, which the classic save reads - so Cancel still discards (nothing
   // is written server-side until Save). The Type-template stamp routes through this editor (see
   // _frzStampTypeTemplate) because a raw #fDesc write under a mounted Tiptap desyncs its model.
@@ -36147,15 +36157,25 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
       var ed=new Editor({
         element:host, extensions:_frzMakeExtensions(T), content:initial||'',
         editorProps:{
-          // Image paste is SWALLOWED (return true = handled, no insert, no upload). The event still bubbles
-          // to the composer's document-level paste listener, which attaches the screenshot to the zone.
-          handlePaste:function(view, e){ var it=(e.clipboardData&&e.clipboardData.items)||[]; for(var i=0;i<it.length;i++){ if(it[i].kind==='file'&&/^image\//.test(it[i].type||'')){ return true; } } return false; },
-          // Image drop on the description is SWALLOWED (no upload); intentional attachments use the zone.
-          handleDrop:function(view, e){ var fs=(e.dataTransfer&&e.dataTransfer.files)||[]; var hasImg=[].slice.call(fs).some(function(f){ return /^image\//.test(f.type||''); }); if(hasImg){ e.preventDefault(); return true; } return false; }
+          // Stage C: a pasted image goes inline. e._frzInline tells the composer's document-level paste
+          // listener (which attaches a screenshot pasted anywhere else) to leave this one alone.
+          handlePaste:function(view, e){ var it=(e.clipboardData&&e.clipboardData.items)||[]; for(var i=0;i<it.length;i++){ if(it[i].kind==='file'&&/^image\//.test(it[i].type||'')){ var f=it[i].getAsFile(); if(f){ e._frzInline=true; ed._frzDraftImg(f); return true; } } } return false; },
+          handleDrop:function(view, e){ var fs=(e.dataTransfer&&e.dataTransfer.files)||[]; var ig=[].slice.call(fs).filter(function(f){ return /^image\//.test(f.type||''); }); if(!ig.length) return false; e.preventDefault(); var at=view.posAtCoords({ left:e.clientX, top:e.clientY }); ig.forEach(function(f){ ed._frzDraftImg(f, at ? at.pos : undefined); }); return true; }
         }
       });
       host._frzEd=ed;
-      _frzBuildToolbar(ed, { buttons:_FRZ_TB_CREATE, cls:'frz-rte-tb-modal', place:function(tb){ fd.parentNode.insertBefore(tb, host); } });
+      // `at` = a drop position; otherwise the image goes AFTER the selection (insertContent would replace a
+      // selected image, and the last image inserted stays selected, so a second image replaced the first).
+      ed._frzDraftImg=function(file, at){   // Stage C: upload as a pending attachment, then insert inline
+        if(!file || !/^image\//.test(file.type||'')) return;
+        Promise.resolve(_call('_frzUploadDraftAtt', file, true)).then(function(entry){
+          if(!entry || !entry.key || ed.isDestroyed) return;
+          var src=null; try{ src=URL.createObjectURL(file); }catch(e){}
+          var pos=(typeof at==='number') ? Math.min(at, ed.state.doc.content.size) : ed.state.selection.to;
+          ed.chain().focus().insertContentAt(pos, [{ type:'image', attrs:{ 'data-att-key':entry.key, src:src, alt:(file.name||'image') } }]).run();
+        });
+      };
+      _frzBuildToolbar(ed, { buttons:_FRZ_TB_CREATE_IMG, cls:'frz-rte-tb-modal', place:function(tb){ fd.parentNode.insertBefore(tb, host); } });
       _frzWireMentions(ed);
       function _sync(){ var d=document.createElement('div'); d.innerHTML=ed.getHTML();
         [].slice.call(d.querySelectorAll('img[data-att-key]')).forEach(function(im){ im.removeAttribute('src'); });
@@ -36165,9 +36185,16 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
       // Keep the stamp overwrite-guard consistent across the async mount boundary: if a stamp landed in
       // the plain box before the editor loaded, re-key _frzStampedHTML to the now-mirrored (sanitized) form.
       if(typeof _frzStampedHTML!=='undefined' && _frzStampedHTML!=null){ _frzStampedHTML = fd.innerHTML || null; }
-      // NO _frzRehydrateEditorImages (create has no stored inline images).
+      // NO _frzRehydrateEditorImages (create has no stored inline images; previews are local blobs).
     }).catch(function(){});
   }
+  // Stage C: removing an inline image's file from the create Attachments list removes the image too.
+  window._frzCreateDropImg=function(key){
+    var h=document.getElementById('frzModalNotes'), ed=h&&h._frzEd; if(!ed || !ed._frzDraftImg || !key || ed.isDestroyed) return;
+    var tr=ed.state.tr, hit=false;
+    ed.state.doc.descendants(function(n, pos){ if(n.type.name==='image' && n.attrs['data-att-key']===key){ tr.delete(tr.mapping.map(pos), tr.mapping.map(pos+n.nodeSize)); hit=true; } });
+    if(hit) ed.view.dispatch(tr);
+  };
   // TYPE-TEMPLATE-2: mount the create-toolbar editor as the Type-template AUTHORING surface (admin only).
   // Same _FRZ_TB_CREATE set the create composer uses, so what an admin authors is exactly what stamps.
   // NO mentions (a template is not a place to @notify), no images (paste/drop swallowed). The editor is
@@ -36231,6 +36258,8 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
   // CREATE-EDITOR-1: the create-mode description set = the comment set MINUS the image button (inline
   // image upload needs an item id, which a not-yet-created item lacks; Stage C is parked). No new buttons.
   var _FRZ_TB_CREATE=['bold','italic','strike','sep','bullet','ordered','task','sep','link'];   // DESC-CHECKBOX-1: +task (also the Admin type-template set)
+  // PRECREATE-ATTACH-1 Stage C: the New Item description adds the image button (templates stay image-free).
+  var _FRZ_TB_CREATE_IMG=_FRZ_TB_CREATE.concat(['image']);
   // DESC-CHECKBOX-1: the EDIT-modal description set = the comment set + the checkbox list. Comments keep
   // _FRZ_TB_COMMENT unchanged (a checkbox list is a description answer, not discussion).
   var _FRZ_TB_MODAL=['bold','italic','strike','sep','bullet','ordered','task','sep','link','image'];

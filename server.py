@@ -2510,6 +2510,22 @@ def intake_team_config(team: str):
             "departments": depts, "projects": _intake_projects(team),
             "deptTypes": dept_types, "questions": questions}
 
+# PRECREATE-ATTACH-1 Stage C: an image put in the description while CREATING an item is stored as
+# <img data-att-key="intake/{team}/..."> until Save. create_project repoints each to the key its file
+# was promoted to; an image whose file was not promoted (removed from the list, bad token, failed copy)
+# is taken out, never left pointing at intake/ (the lifecycle rule deletes those objects).
+_DRAFT_IMG_RE = re.compile(r'<img\b[^>]*?\bdata-att-key="(intake/[^"]*)"[^>]*>', re.I)
+
+def _repoint_draft_images(html_s: str, keymap: dict) -> str:
+    def _sub(m):
+        new = keymap.get(m.group(1))
+        if not new:
+            return ""
+        s = m.group(0)
+        a, b = m.start(1) - m.start(0), m.end(1) - m.start(0)
+        return s[:a] + new + s[b:]
+    return _DRAFT_IMG_RE.sub(_sub, html_s)
+
 def _promote_intake_attachments(team: str, pid: int, atts: list):
     """Copy-on-submit (INTAKE-PROMOTE-1): copy each intake/{team}/ attachment to items/{pid}/ so the
     intake/ prefix becomes genuinely transient (a lifecycle rule can then reap it safely - Part C).
@@ -6198,6 +6214,7 @@ def create_project(body: dict, auth: dict = Depends(require_role("admin", "edito
     # a key under this team's intake prefix, and a size within the cap. A failing entry is DROPPED, never
     # fatal. Capped at 10 (matching the intake submit path). S3 copies run OUTSIDE any db connection.
     _att_dropped = []
+    _keymap = {}   # Stage C: intake/ key -> promoted items/{pid}/ key, for inline description images
     if isinstance(_pending_atts, list) and _pending_atts:
         _recs, _now = [], datetime.now(timezone.utc).isoformat()
         for a in _pending_atts[:10]:
@@ -6224,6 +6241,8 @@ def create_project(body: dict, auth: dict = Depends(require_role("admin", "edito
                 _att_dropped += copy_dropped
                 # 2.2e / A1.3 belt-and-suspenders: persist ONLY keys that actually landed under items/{pid}/.
                 saved = [r for r in promoted if str(r.get("key") or "").startswith(f"items/{body['id']}/")]
+                _orig = {r["id"]: r["key"] for r in _recs}
+                _keymap = {_orig[r["id"]]: r["key"] for r in saved if r.get("id") in _orig}
                 if saved:
                     with db(team) as c:
                         c.execute("UPDATE projects SET data=json_set(data, '$.attachments', json(?)) WHERE id=?",
@@ -6231,6 +6250,14 @@ def create_project(body: dict, auth: dict = Depends(require_role("admin", "edito
                     body["attachments"] = saved
             except Exception as e:
                 log.warning(f"[Attach] create-mode promotion failed for item {body.get('id')}: {e}")
+    _desc = body.get("description")
+    if isinstance(_desc, str) and 'data-att-key="intake/' in _desc:   # PRECREATE-ATTACH-1 Stage C
+        _new_desc = _repoint_draft_images(_desc, _keymap)
+        if _new_desc != _desc:
+            with db(team) as c:
+                c.execute("UPDATE projects SET data=json_set(data, '$.description', ?) WHERE id=?",
+                          (_new_desc, body["id"]))
+            body["description"] = _new_desc
     # PRECREATE-LINKS-1: promote pending create-mode reference links. A link is {label, url} - no S3,
     # no token, no bytes. `extLinks` was stripped above (server-owned); `pendingLinks` is the ONLY
     # create-time seed and is validated HERE through the shared _normalize_link_fields (the same
