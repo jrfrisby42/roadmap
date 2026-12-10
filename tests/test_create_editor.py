@@ -36,12 +36,14 @@ def _stamp(src):
 
 
 def test_create_toolbar_set_excludes_image_keeps_the_six():
-    """Create set = comment set minus 'image'. Revert: put 'image' back and case 3 (image absent) fails."""
+    """_FRZ_TB_CREATE (also the Admin type-template set) has no image button; PRECREATE-ATTACH-1 Stage C
+    gives the New Item description its own _FRZ_TB_CREATE_IMG = that set + image."""
     src = _html()
     m = re.search(r"var _FRZ_TB_CREATE=(\[[^\]]*\]);", src)
     assert m, "_FRZ_TB_CREATE must be defined"
     arr = m.group(1)
-    assert "'image'" not in arr, "the image button must NOT be in the create toolbar set"
+    assert "'image'" not in arr, "the shared create/template set must NOT carry the image button"
+    assert "var _FRZ_TB_CREATE_IMG=_FRZ_TB_CREATE.concat(['image']);" in src
     for b in ("'bold'", "'italic'", "'strike'", "'bullet'", "'ordered'", "'link'"):
         assert b in arr, f"the create toolbar must keep {b}"
 
@@ -58,12 +60,12 @@ def test_init_routes_create_to_the_create_mount_not_an_early_return():
 def test_create_mount_uses_create_toolbar_and_no_id_dependencies():
     src = _html()
     cm = _create_mount(src)
-    assert "buttons:_FRZ_TB_CREATE" in cm, "create mount must use the create (no-image) toolbar set"
-    assert "_frzInsertImage(" not in cm, "create must NOT call the upload path (no half-upload)"
+    assert "buttons:_FRZ_TB_CREATE_IMG" in cm, "create mount uses the create set + image (Stage C)"
+    assert "_frzInsertImage(" not in cm, "create must NOT call the item upload path (it needs an item id)"
     assert "_frzRehydrateEditorImages(" not in cm, "create must NOT call rehydrate (no stored inline images)"
     assert "_frzWireMentions(ed)" in cm, "mentions still wired (they degrade gracefully with no item)"
-    # image paste is swallowed (return true), not inserted/uploaded
-    assert "handlePaste" in cm and "return true" in cm, "an image paste must be swallowed in create"
+    # Stage C: an image paste goes through the draft upload and is marked so the document listener skips it
+    assert "handlePaste" in cm and "e._frzInline=true; ed._frzDraftImg(f); return true;" in cm
 
 
 def test_stamp_is_editor_aware():
