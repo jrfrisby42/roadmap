@@ -50,8 +50,9 @@ def test_no_tab_rows_left_in_the_shell():
 
 
 def test_rail_swaps_to_admin_menu():
-    rr = HTML.split("  function renderRail(){", 1)[1][:400]
-    assert "root.classList.toggle('frz-admin-active', state.view==='admin')" in rr
+    rr = HTML.split("  function renderRail(){", 1)[1][:700]
+    assert "var _admRail = state.view==='admin' && !state.onItem;" in rr
+    assert "root.classList.toggle('frz-admin-active', _admRail)" in rr and "if(_admRail) _frzRenderAdmNav();" in rr
     assert ".frz-beta.frz-admin-active .frz-scroll:not(.frz-adm-nav) { display:none; }" in HTML
     assert 'id="frzAdmNav"' in HTML
 
@@ -72,3 +73,13 @@ def test_dark_mode_buttons_and_classic_phone_rules():
     assert ":not(.btn-add-dev)" in clobber and ":not(.frz-adm-pill)" in clobber
     assert "body:not(.frz-beta-active) .admin-modal { width: 98vw !important; }" in HTML
     assert ".modal:not(.frz-composer):not(.frz-adminpage .admin-modal)" in HTML
+
+
+def test_item_opened_from_admin_shows_the_main_rail():
+    """ADMIN-ITEM-RAIL-1: openItem sets onItem before renderRail, so an item searched from Admin gets the main rail;
+    setAdmin clears onItem before its renderRail, so Back brings the admin menu back."""
+    oi = HTML.split("  function openItem(id, opts){", 1)[1].split("\n  function ", 1)[0]
+    assert oi.index("state.onItem=true;") < oi.index("renderRail();")
+    sa = HTML.split("state.onItem=false; state.itemId=null; state.view='admin';", 1)[1][:2000]
+    assert "renderRail();" in sa
+    assert "function _searchGlobal(){ return state.onItem || state.view==='my-home' || state.view==='admin'; }" in HTML
