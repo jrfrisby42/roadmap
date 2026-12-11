@@ -25986,8 +25986,11 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
   }
   function renderRail(){
     // ADMIN-PAGE-1: in Admin the rail shows the grouped admin menu instead (CSS keys on frz-admin-active).
-    if(root) root.classList.toggle('frz-admin-active', state.view==='admin');
-    if(state.view==='admin') _frzRenderAdmNav();
+    // ADMIN-ITEM-RAIL-1: an item opened from Admin (search, a link) keeps state.view==='admin' underneath so Back
+    // returns there, but the rail goes back to the main menu while the item is open; setAdmin restores the admin menu.
+    var _admRail = state.view==='admin' && !state.onItem;
+    if(root) root.classList.toggle('frz-admin-active', _admRail);
+    if(_admRail) _frzRenderAdmNav();
     var nav = document.getElementById('frzViewNav');
     nav.querySelectorAll('.frz-item').forEach(function(b){ b.remove(); });
     var homeNav = document.getElementById('frzHomeNav');   // RAIL-TIDY-1: My Home lives in its own container ABOVE the VIEWS heading
@@ -31388,7 +31391,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
   // on a view (where the box mirrors the live #itemSearch filter value).
   // Global "Search items" (jump) mode applies on the item page AND on My Home;
   // every other view uses the per-view "Filter items" mirror.
-  function _searchGlobal(){ return state.onItem || state.view==='my-home'; }
+  function _searchGlobal(){ return state.onItem || state.view==='my-home' || state.view==='admin'; }   // ADMIN-ITEM-RAIL-1: Admin has no list to filter, so its box searches items
   function _frzSyncSearchMode(){
     var fs=document.getElementById('frzSearch'), sb=document.getElementById('frzSearchResults'); if(!fs) return;
     if(sb) sb.hidden=true;
