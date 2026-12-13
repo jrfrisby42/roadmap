@@ -252,8 +252,6 @@ Self-service password management, sent through SES via **boto3 + the EC2 instanc
 └── /data/tenants/<team>/roadmap.db    # per-team SQLite (created on demand)
 ```
 
-Both files in this repo are also mirrored at `/mnt/project/` when working in this environment.
-
 ---
 
 ## Working conventions (READ THIS BEFORE EDITING)
@@ -262,30 +260,35 @@ These have been hard-won across many sessions. Following them saves churn.
 
 ### 1. The HTML file is monolithic — accept it, don't fight it
 
-`roadmap.html` is one ~13k-line file with `<style>`, then HTML body, then a single `<script>` block. We've discussed splitting it; the consensus is **don't** unless we're doing a full SPA rewrite. Splitting buys ergonomics only, costs the deploy simplicity, and risks breaking working code with no test suite.
+`roadmap.html` is one ~38k-line file: `<style>`, the HTML body, then four inline `<script>` blocks (the classic app first, the Flow shell after it). We've discussed splitting it; the consensus is **don't** unless we're doing a full SPA rewrite. Splitting buys ergonomics only, costs the deploy simplicity, and risks breaking working code with no test suite.
 
 When editing, navigate by searching for function names (`function renderKanban`) or DOM ids (`id="capCalModalBg"`).
 
-### 2. Edit with `str_replace`, not by rewriting the whole file
+### 2. Make targeted edits, not whole-file rewrites
 
-Both files are large. Use `str_replace` with enough surrounding context to make the match unique. Never overwrite the whole file unless you really need to (e.g., a major refactor).
+Both files are large. Use the Edit tool with enough surrounding context to make the match unique. Never overwrite the whole file unless you really need to (e.g., a major refactor).
 
-When patching the frontend programmatically (e.g. a Python `str_replace` script inside `bash_tool`), always run a syntax check after:
+When patching programmatically (a Python script run from the shell), keep each file's line endings: `roadmap.html` is LF, `server.py`, `CLAUDE.md` and the tests are CRLF. Open with `io.open(path, encoding='utf-8', newline='')` and write back the same way, then check `git diff --stat` only shows the lines you meant to change. Always run the syntax checks after:
 
 ```bash
 # Python
-python3 -c "import ast; ast.parse(open('server.py').read()); print('server.py OK')"
+python -c "import ast; ast.parse(open('server.py', encoding='utf-8').read()); print('server.py OK')"
 
-# JS inside the HTML
-python3 -c "
-import re
-c = open('roadmap.html').read()
-s = re.findall(r'<script>(.*?)</script>', c, re.DOTALL)[0]
-open('/tmp/chk.js','w').write(s)
-" && node --check /tmp/chk.js && echo 'JS OK'
+# JS: roadmap.html has 4 inline <script> blocks; check each one.
+# There is no node on PATH here; VS Code's Electron runs as node.
+python - "$TEMP/claude/jschk" <<'EOF'
+import re, sys, os
+os.makedirs(sys.argv[1], exist_ok=True)
+c = open('roadmap.html', encoding='utf-8').read()
+for i, b in enumerate(re.findall(r'<script>(.*?)</script>', c, re.DOTALL)):
+    open(f'{sys.argv[1]}/b{i}.js', 'w', encoding='utf-8').write(b)
+EOF
+for f in "$TEMP"/claude/jschk/b*.js; do
+  ELECTRON_RUN_AS_NODE=1 "/c/Users/JRFrisby/AppData/Local/Programs/Microsoft VS Code/Code.exe" --check "$f" && echo "$(basename "$f") OK"
+done
 ```
 
-The HTML has exactly one `<script>` block (no `src=`); the regex above grabs it. If a future change adds more script tags, adapt accordingly.
+The portal pages' script lives in `server.py` (server-rendered); check it the same way when you change it.
 
 ### 3. Status semantics are config-driven — never hardcode status names
 

@@ -81,7 +81,8 @@ server.py / roadmap.html - illustrative, to be implemented once a backend is cho
 ### Server sketch (server.py) - Anthropic Claude variant (chosen), admin-gated
 ```python
 # .env:  ANTHROPIC_API_KEY=...   (per-team aiEnabled is a config flag, not .env)
-# Model: default to the latest capable Claude model id at build time (verify current id).
+# Model: claude-opus-5-5 (current default as of 2026-12). Thinking is always on for it (no budget_tokens,
+# no thinking:{type:"disabled"}, no temperature); depth is set with output_config.effort (default medium).
 import os, json, urllib.request
 
 @app.post("/api/ai/complete")
@@ -102,8 +103,9 @@ def ai_complete(body: dict = Body(...), auth: dict = Depends(require_role("admin
         "resolve":   "Given the activity and comments, suggest a short resolution summary.",
     }.get(action, "Assist with the user's text. Return only the result.")
     payload = json.dumps({
-        "model": "claude-sonnet-4-5",              # verify the current model id at build time
-        "max_tokens": 600, "system": system,
+        "model": "claude-opus-5-5",                # verify the current model id at build time
+        "max_tokens": 4000, "system": system,      # thinking counts toward max_tokens; the reply itself stays short
+        "output_config": {"effort": "low"},        # short text edits do not need deep thinking
         "messages": [{"role": "user", "content": prompt}],
     }).encode()
     req = urllib.request.Request("https://api.anthropic.com/v1/messages", data=payload, method="POST",
