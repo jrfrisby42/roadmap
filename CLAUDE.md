@@ -6,12 +6,12 @@ This file gives Claude Code the context it needs to be useful immediately. Read 
 
 ## What this project is
 
-**Frazil Roadmap** (now branded **Frazil Flow**) is an internal, multi-tenant team roadmap / Gantt / Kanban / planning tool. It is live in production at `https://flow.frazil.app` (running on EC2; the legacy `https://roadmap.frazil.app` 301-redirects to it via Caddy). Current version is **4.32.1** (set in both `server.py` `APP_VERSION` and `roadmap.html` `const APP_VERSION`).
+**Frazil Roadmap** (now branded **Frazil Flow**) is an internal, multi-tenant team roadmap / Gantt / Kanban / planning tool. It is live in production at `https://flow.frazil.app` (running on EC2; the legacy `https://roadmap.frazil.app` 301-redirects to it via Caddy). Current version is **6.62.87** as of 2026-12-10 (set in both `server.py` `APP_VERSION` and `roadmap.html` `const APP_VERSION`; those two lines are the source of truth).
 
 The whole app is **two files**:
 
-- `server.py` — FastAPI + SQLite backend (~4,700 lines)
-- `roadmap.html` — entire frontend: HTML, CSS, and JS in one file (~20,200 lines)
+- `server.py` — FastAPI + SQLite backend (~17,400 lines)
+- `roadmap.html` — entire frontend: HTML, CSS, and JS in one file (~38,500 lines)
 
 No build step. No bundler. No npm. The HTML file is served directly by FastAPI at `/`. This is intentional — it keeps deploy to a single `scp` of two files.
 
@@ -63,13 +63,13 @@ The Flow shell is an **additive** left-rail UI built on top of the original app.
 - **List columns (4.9.22–4.9.26)** — model-driven List render; user-reorderable columns (↑/↓ in the Columns picker, persisted per-user via `frazil_beta_listorder_<user>`); added Project/Description columns; Gantt inline legend; CSV export follows display order.
 - **List filter-aware pills + resizable columns (4.10.1)** — rail count pills reflect the active filter; Name/Description are drag-resizable (widths per-user in `frazil_beta_listwidths_<user>`). ⚠ **KNOWN DEFERRED BUG:** the PROJECTS count pills only *approximate* assignee/`q` filters (inert until Assignee is used) — full writeup + fix in `design/flow-road-off-jira.md` item #10.
 
-**Shipped 4.10.0 → 4.32.1 (this list predates them):**
+**Shipped 4.10.0 → 6.62.x (the lists above predate them):**
 - **Public intake portal (Tier 2)** — unauthenticated ticket submission at `/report`, token-gated status pages (`/ticket`), and a cross-team reporter list (`/my-tickets`). Server-rendered in `server.py`; config keys `intakeEnabled/Types/Projects/NotifyEmail/Domains/ProjectEmails`, Cloudflare Turnstile, SES emails. **Full guide in `INTAKE-PORTAL.md`.** Terminology: reporter-facing says "ticket", internal says "Item" (see rule below).
 - **Departments (4.28–4.30, COMPLETE)** — admin-managed per-team departments with per-dept color + notify emails (config key **`departmentMeta`**). Dept-notify emails fire on portal submit (deduped vs reporter/team), and a **no-login department queue** lives on `/my-tickets?team=&dept=` (gated to the email's dept membership; anti-enumeration 404). Plan: `design/department-feature-plan.md`.
 - **Portal ticket readability (4.31)** — reporter **descriptions store as safe HTML** (`html.escape(text).replace("\n","<br>")`) so line breaks persist through the app's `innerHTML`/Tiptap round-trip and show in emails. Public pages/emails render the description **as-is** (don't re-escape). Portal **status pills mirror the logged-in badge** via `_status_color`/`_status_cls` (replicates `statusCls`: 7 flags in priority order + positional fallback; returns the exact `.s-*` swatch). Portal pages carry `/favicon.png`.
 - **Mobile companion UI (4.10.0, extended 4.32.x)** — phone-only (`@media (max-width:640px)`), desktop-inert. Bottom tab bar + FAB; **item taps open the item PAGE, not a modal** (guarded in `openProjectModal` + the List panel interceptor; New Item stays a sheet); the left menu is a **full-screen scrolling page** with an X to close. ⚠ **CSS gotcha:** the full-screen rail rule must match the specificity of the `.frz-narrow` drawer rule (~L15714) or the rail stays a 232px drawer under the scrim. New Item modal fields stack via `.form-grid{grid-template-columns:1fr}`.
 
-> **Current version is 4.32.1** (keep `server.py APP_VERSION` and `roadmap.html const APP_VERSION` in sync). The "4.9.26" in the intro paragraph above is stale historical text.
+> **Current version is 6.62.87** as of 2026-12-10 (keep `server.py APP_VERSION` and `roadmap.html const APP_VERSION` in sync; bump both on every deploy).
 
 **New `server.py` surface (all additive):**
 - Shared config-backed endpoints (any authed user): `GET/PUT /api/boards`, `/api/sprints`, `/api/releases` (config keys, NOT `VALID_KEYS`).
@@ -177,7 +177,7 @@ How isolation works (see `tests/conftest.py`):
 - `TOKEN_SECRET` is pinned and Jira creds are blanked in `conftest.py` before import.
 - Each test gets a fresh uniquely-named team. Role-gating/business-logic tests mint tokens directly via `server.create_token(...)` to skip the login rate limiter; the login flow itself is covered in `test_auth.py`.
 
-Current coverage (`tests/`, ~242 tests, all green): liveness; auth + role gating + login rate limit; the `testWeeks >= dueWeeks` 422; `parallelResources` rounding (create *and* update) + active-status lock; config `VALID_KEYS` allowlist + `/api/all` shape; capacity overrides (upsert/validation/ceiling/batch/delete/effective resolution); planning sessions (lifecycle, payload validation, and atomic commit applying Review/Sprint/Release/deferral status changes through the config-driven status-flag maps); and the `/beta` server surface — boards/sprints/releases endpoints + validation, attachments (size guard, filename/key shaping, auth, record/list/delete), notifications (mention/assign/status/comment generation, self-suppression, mark-read, watch/unwatch, per-user privacy, and the watchers-survive-a-full-blob-PUT regression guard), the **`richTextEditor`** flag (default-on, admin-gate, presence-only migration), **comment threads** (`parent_id` + root normalization, reply-notifies-parent self-suppressed, mention-in-reply, cascade delete), and the **natural `item_key` List sort** (asc/desc order + correctness across pagination). Extend it when you touch those areas. Run `pytest` before any deploy.
+Current coverage (`tests/`, 2,026 tests in ~200 files as of 6.62.87, all green; the list below is the original core, and most features since have their own `tests/test_<feature>.py`): liveness; auth + role gating + login rate limit; the `testWeeks >= dueWeeks` 422; `parallelResources` rounding (create *and* update) + active-status lock; config `VALID_KEYS` allowlist + `/api/all` shape; capacity overrides (upsert/validation/ceiling/batch/delete/effective resolution); planning sessions (lifecycle, payload validation, and atomic commit applying Review/Sprint/Release/deferral status changes through the config-driven status-flag maps); and the `/beta` server surface — boards/sprints/releases endpoints + validation, attachments (size guard, filename/key shaping, auth, record/list/delete), notifications (mention/assign/status/comment generation, self-suppression, mark-read, watch/unwatch, per-user privacy, and the watchers-survive-a-full-blob-PUT regression guard), the **`richTextEditor`** flag (default-on, admin-gate, presence-only migration), **comment threads** (`parent_id` + root normalization, reply-notifies-parent self-suppressed, mention-in-reply, cascade delete), and the **natural `item_key` List sort** (asc/desc order + correctness across pagination). Extend it when you touch those areas. Run `pytest` before any deploy.
 
 Frontend-only behavior (the Tiptap editor, sanitizer allowlist, node round-trips) has no pytest coverage — it was verified headlessly during the build via jsdom + the pinned packages (a throwaway harness, not committed). Re-verify node round-trips that way when changing the editor.
 
@@ -252,8 +252,6 @@ Self-service password management, sent through SES via **boto3 + the EC2 instanc
 └── /data/tenants/<team>/roadmap.db    # per-team SQLite (created on demand)
 ```
 
-Both files in this repo are also mirrored at `/mnt/project/` when working in this environment.
-
 ---
 
 ## Working conventions (READ THIS BEFORE EDITING)
@@ -262,30 +260,35 @@ These have been hard-won across many sessions. Following them saves churn.
 
 ### 1. The HTML file is monolithic — accept it, don't fight it
 
-`roadmap.html` is one ~13k-line file with `<style>`, then HTML body, then a single `<script>` block. We've discussed splitting it; the consensus is **don't** unless we're doing a full SPA rewrite. Splitting buys ergonomics only, costs the deploy simplicity, and risks breaking working code with no test suite.
+`roadmap.html` is one ~38k-line file: `<style>`, the HTML body, then four inline `<script>` blocks (the classic app first, the Flow shell after it). We've discussed splitting it; the consensus is **don't** unless we're doing a full SPA rewrite. Splitting buys ergonomics only, costs the deploy simplicity, and risks breaking working code with no test suite.
 
 When editing, navigate by searching for function names (`function renderKanban`) or DOM ids (`id="capCalModalBg"`).
 
-### 2. Edit with `str_replace`, not by rewriting the whole file
+### 2. Make targeted edits, not whole-file rewrites
 
-Both files are large. Use `str_replace` with enough surrounding context to make the match unique. Never overwrite the whole file unless you really need to (e.g., a major refactor).
+Both files are large. Use the Edit tool with enough surrounding context to make the match unique. Never overwrite the whole file unless you really need to (e.g., a major refactor).
 
-When patching the frontend programmatically (e.g. a Python `str_replace` script inside `bash_tool`), always run a syntax check after:
+When patching programmatically (a Python script run from the shell), keep each file's line endings: `roadmap.html` is LF, `server.py`, `CLAUDE.md` and the tests are CRLF. Open with `io.open(path, encoding='utf-8', newline='')` and write back the same way, then check `git diff --stat` only shows the lines you meant to change. Always run the syntax checks after:
 
 ```bash
 # Python
-python3 -c "import ast; ast.parse(open('server.py').read()); print('server.py OK')"
+python -c "import ast; ast.parse(open('server.py', encoding='utf-8').read()); print('server.py OK')"
 
-# JS inside the HTML
-python3 -c "
-import re
-c = open('roadmap.html').read()
-s = re.findall(r'<script>(.*?)</script>', c, re.DOTALL)[0]
-open('/tmp/chk.js','w').write(s)
-" && node --check /tmp/chk.js && echo 'JS OK'
+# JS: roadmap.html has 4 inline <script> blocks; check each one.
+# There is no node on PATH here; VS Code's Electron runs as node.
+python - "$TEMP/claude/jschk" <<'EOF'
+import re, sys, os
+os.makedirs(sys.argv[1], exist_ok=True)
+c = open('roadmap.html', encoding='utf-8').read()
+for i, b in enumerate(re.findall(r'<script>(.*?)</script>', c, re.DOTALL)):
+    open(f'{sys.argv[1]}/b{i}.js', 'w', encoding='utf-8').write(b)
+EOF
+for f in "$TEMP"/claude/jschk/b*.js; do
+  ELECTRON_RUN_AS_NODE=1 "/c/Users/JRFrisby/AppData/Local/Programs/Microsoft VS Code/Code.exe" --check "$f" && echo "$(basename "$f") OK"
+done
 ```
 
-The HTML has exactly one `<script>` block (no `src=`); the regex above grabs it. If a future change adds more script tags, adapt accordingly.
+The portal pages' script lives in `server.py` (server-rendered); check it the same way when you change it.
 
 ### 3. Status semantics are config-driven — never hardcode status names
 
@@ -365,7 +368,7 @@ The server-rendered audit log at `/audit` uses `html.escape()` on every dynamic 
 
 The frontend assumes:
 - `GET /api/all` returns `{projects, config, activities, ...}` in one call
-- `PUT /api/config/{key}` for any of the keys in `VALID_KEYS` (server.py line ~986)
+- `PUT /api/config/{key}` for any of the keys in `VALID_KEYS` (server.py line ~7105)
 - Token comes back from `POST /api/login`; client stores it as `frazil_token` in `localStorage` and sends `Authorization: Bearer <token>` and `X-Team: <team>` on every request
 
 If you're tempted to "improve" the API shape, check the frontend first — a lot depends on these contracts.
@@ -450,7 +453,7 @@ Pushing notes to Jira goes through `PUT /api/jira/issue/{key}` with `{ fields: {
 3. Use `auth: dict = Depends(require_role(...))` and read `auth["team"]`, `auth["username"]`.
 4. Wrap DB access in `with db(team) as c:` — the helper handles commit/rollback.
 5. Call `write_audit(team, "action", username, pid, name, changes=...)` for any mutation worth tracking.
-6. Frontend: add a method to the `API` object near `const API = {` (~line 1990 in roadmap.html) — it handles the auth header and X-Team automatically.
+6. Frontend: add a method to the `API` object near `const API = {` (~line 3145 in roadmap.html) — it handles the auth header and X-Team automatically.
 
 ### Add a new config key
 
@@ -459,7 +462,7 @@ Pushing notes to Jira goes through `PUT /api/jira/issue/{key}` with `{ fields: {
 3. Also add the key in `_migrate_config_keys()` so existing team DBs get backfilled on next boot.
 4. Frontend: declare the variable at module top (near `let ownerCapacity = {}`), load it in `boot()` from `data.config`, and persist with `API.putConfig(key, value)`.
 
-**Current `VALID_KEYS`** (the `PUT /api/config/{key}` allowlist, `server.py` ~line 1961):
+**Current `VALID_KEYS`** (the `PUT /api/config/{key}` allowlist, `server.py` ~line 7105; the list below is partial, read the code for the full set):
 - **Shared lists:** `developers`, `statuses`, `delayReasons`, `products`, `users`, `types`, `departments`, `changeReasons`, `deferReasons`
 - **Capacity & scheduling:** `ownerCapacity`, `typeScheduled`
 - **Status flags** (config-driven, see rule 3): `statusIsActive`, `statusIsTerminal`, `statusIsDefault`, `statusIsDeferred`, `statusIsReleased`, `statusIsApproved`, `statusIsTesting`, `statusIsBlocked`
