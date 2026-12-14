@@ -19,10 +19,16 @@ def _mk(client, admin_headers, **fields):
 
 
 def _seed_contrib_user(client, admin_headers, owner_filter=""):
-    """Put contrib1 in the users config (needed for pod scope and for @mention parsing)."""
-    client.put("/api/config/users",
-               json=[{"username": "contrib1", "role": "contributor", "ownerFilter": owner_filter}],
-               headers=admin_headers)
+    """Put contrib1 in the users config (needed for pod scope and for @mention parsing). Keeps the
+    other users (SEC-STAGE1: a token for a user dropped from the list stops working)."""
+    import json as _j
+    with server.db(admin_headers["X-Team"]) as c:
+        users = _j.loads(c.execute("SELECT value FROM config WHERE key='users'").fetchone()["value"])
+    users = [u for u in users if u.get("username") != "contrib1"]
+    for u in users:
+        u.pop("password", None)
+    users.append({"username": "contrib1", "role": "contributor", "ownerFilter": owner_filter})
+    client.put("/api/config/users", json=users, headers=admin_headers)
 
 
 # ── B1.1 bulk payload (/api/all) ────────────────────────────────────────────────

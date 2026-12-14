@@ -33,7 +33,8 @@ def _setup(team, monkeypatch, reject_reporter=False):
     monkeypatch.setattr(server, "_jira_req", fake)
     users = [{"username": "admin", "name": "Admin Person", "role": "admin", "email": "admin@x.com"},
              {"username": "amy", "name": "Amy Ames", "role": "editor", "email": "amy@x.com"},
-             {"username": "bob", "name": "Bob Burns", "role": "editor", "email": "bob@x.com"}]
+             {"username": "bob", "name": "Bob Burns", "role": "editor", "email": "bob@x.com"},
+             {"username": "editor1", "role": "editor"}]   # editor_headers' user (SEC-STAGE1: must exist)
     with server.db(team) as c:
         c.execute("INSERT OR REPLACE INTO config(key,value) VALUES('users',?)", (json.dumps(users),))
     return calls

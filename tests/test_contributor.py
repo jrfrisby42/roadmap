@@ -39,10 +39,15 @@ def _seed_status_flow_with_offflow(client, admin_headers):
 
 
 def _seed_contrib_pod(client, admin_headers, pod):
-    """Give contrib1 an ownerFilter (pod) so pod-based scope resolves server-side."""
-    client.put("/api/config/users",
-               json=[{"username": "contrib1", "role": "contributor", "ownerFilter": pod}],
-               headers=admin_headers)
+    """Give contrib1 an ownerFilter (pod) so pod-based scope resolves server-side. Keeps the other
+    users (SEC-STAGE1: a token for a user dropped from the list stops working)."""
+    with server.db(admin_headers["X-Team"]) as c:
+        users = json.loads(c.execute("SELECT value FROM config WHERE key='users'").fetchone()["value"])
+    users = [u for u in users if u.get("username") != "contrib1"]
+    for u in users:
+        u.pop("password", None)
+    users.append({"username": "contrib1", "role": "contributor", "ownerFilter": pod})
+    client.put("/api/config/users", json=users, headers=admin_headers)
 
 
 # ── Scope: assignee ───────────────────────────────────────────────────────────

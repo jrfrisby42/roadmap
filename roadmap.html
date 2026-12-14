@@ -4412,6 +4412,16 @@ var _SRH_VIDEO_HOSTS = {'www.youtube.com':1,'youtube.com':1,'www.youtube-nocooki
   'youtube-nocookie.com':1,'player.vimeo.com':1,'www.loom.com':1,'loom.com':1};
 function _srhSafeURL(v){ return /^(?:https?:|mailto:|tel:|#)/i.test(String(v||'').trim()); }
 function _srhVideoHost(src){ try{ var u=new URL(String(src||''), location.href); return u.protocol==='https:' && !!_SRH_VIDEO_HOSTS[u.hostname]; }catch(e){ return false; } }
+// SEC-STAGE1 S4: parse untrusted HTML WITHOUT running it. An element made by `document` loads its
+// <img>/<video>/<svg image> even while detached, so an `onerror` in a stored description fires the
+// moment it is parsed. An element owned by a document with no browsing context never fetches or runs
+// anything. Use this (or a <template>) whenever stored/remote HTML is parsed only to read or rewrite it.
+var _INERT_DOC = document.implementation.createHTMLDocument('');
+function _inertDiv(html){
+  var d = _INERT_DOC.createElement('div');
+  d.innerHTML = html == null ? '' : String(html);
+  return d;
+}
 function sanitizeRichHTML(html){
   var tpl = document.createElement('template');
   tpl.innerHTML = String(html==null ? '' : html);
@@ -13968,10 +13978,10 @@ function descToPlainText(html){
   const s = String(html);
   if(!s) return '';
   // DOM extraction: textContent decodes ALL entities natively (&nbsp; → U+00A0, &amp; → &, …).
-  // A detached element never fetches/executes, so this only parses. Remove script/style/img
-  // nodes so their content/markup never leaks into the text.
-  const d = document.createElement('div');
-  d.innerHTML = s;
+  // Parsed in an INERT document (_inertDiv): a plain detached div would still load an <img> and
+  // fire its onerror (SEC-STAGE1 S4). Remove script/style/img nodes so their content/markup never
+  // leaks into the text.
+  const d = _inertDiv(s);
   d.querySelectorAll('script, style, img').forEach(function(n){ n.remove(); });
   // Preserve word boundaries across blocks - textContent alone fuses "para1.para2."
   // (the regex version inserted spaces at block ends; keep that). Still DOM-based.
@@ -19430,6 +19440,9 @@ async function exportPNG(){
   if(!window.html2canvas){
     const script = document.createElement('script');
     script.src = 'https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js';
+    // SEC-STAGE1 S8: Subresource Integrity - a tampered CDN copy is refused (hash = cdnjs's published SRI).
+    script.integrity = 'sha512-BNaRQnYJYiPSqHHDb58B0yaPfCu+Wgds8Gp/gU33kqBtgNS4tSPHuGibyoeqMV/TJlSKda6FXzoEyYGjTe+vXA==';
+    script.crossOrigin = 'anonymous';
     script.onload = ()=> _doExportPNG();
     document.head.appendChild(script);
   } else {
@@ -21867,7 +21880,7 @@ function htmlToADF(html){
     flush();
     return out;
   }
-  var root=document.createElement('div'); root.innerHTML=html||'';
+  var root=_inertDiv(html||'');   // SEC-STAGE1 S4: inert parse - the old description is raw stored HTML
   [].slice.call(root.querySelectorAll('table, details.frz-expand, div.frz-panel, img, iframe'))
     .forEach(function(n){ n.parentNode && n.parentNode.removeChild(n); });   // strip local-only (keep <mark>/.frz-mention)
   var content=blocks(root);
@@ -35667,6 +35680,10 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
     _frzPurifyP = new Promise(function(res, rej){
       var s=document.createElement('script');
       s.src='https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js';
+      // SEC-STAGE1 S8: Subresource Integrity - the sanitizer itself must not be swappable by a CDN
+      // compromise. Bump the hash with the version (sha256 cross-checked against jsDelivr's metadata).
+      s.integrity='sha384-+VfUPEb0PdtChMwmBcBmykRMDd+v6D/oFmB3rZM/puCMDYcIvF968OimRh4KQY9a';
+      s.crossOrigin='anonymous';
       s.onload=function(){ _frzInstallPurifyHooks(); res(window.DOMPurify); };
       s.onerror=function(){ rej(new Error('DOMPurify load failed')); };
       document.head.appendChild(s);
@@ -35732,7 +35749,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
   // Strip local-only blocks (tables/panels/expand/images/iframes) so they never reach
   // Jira AND don't perturb change-detection.
   function _frzStripLocalOnly(html){
-    var d=document.createElement('div'); d.innerHTML=html||'';
+    var d=_inertDiv(html||'');   // SEC-STAGE1 S4: inert parse
     [].slice.call(d.querySelectorAll('table, details.frz-expand, div.frz-panel, img, iframe')).forEach(function(n){ n.parentNode && n.parentNode.removeChild(n); });
     return d.innerHTML;
   }
@@ -35833,7 +35850,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
     if(_frzDescTickBusy) return;
     var p=_frzCurItem(); if(!p || !_call('_ipCanWrite', p)) return;
     var all=[].slice.call(document.querySelectorAll('#ipNotes li[data-type="taskItem"]')), idx=all.indexOf(li);
-    var d=document.createElement('div'); d.innerHTML=p.description||'';
+    var d=_inertDiv(p.description||'');   // SEC-STAGE1 S4: inert parse of the stored description
     var target=d.querySelectorAll('li[data-type="taskItem"]')[idx]; if(!target) return;
     var now=target.getAttribute('data-checked')==='true';
     target.setAttribute('data-checked', now?'false':'true');
@@ -36225,7 +36242,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
   window.frzRteEnabled=frzRteEnabled;   // TYPE-TEMPLATE-2: the classic type-template authoring (openTypeTemplate) gates on this beta flag
   // Sanitize an authored template to what will actually be stored/stamped (strips inline-image src like the
   // composer's _sync; the template editor blocks images anyway, so this is just the shared save shape).
-  window._frzSanitizeHTML=function(h){ try{ var d=document.createElement('div'); d.innerHTML=(h||''); [].slice.call(d.querySelectorAll('img[data-att-key]')).forEach(function(im){ im.removeAttribute('src'); }); return frzSanitize(d.innerHTML); }catch(e){ return h||''; } };
+  window._frzSanitizeHTML=function(h){ try{ var d=_inertDiv(h||'');   /* SEC-STAGE1 S4: inert parse */ [].slice.call(d.querySelectorAll('img[data-att-key]')).forEach(function(im){ im.removeAttribute('src'); }); return frzSanitize(d.innerHTML); }catch(e){ return h||''; } };
 
   // Mention typeahead inside the editor - reuses the existing menu + capture-keydown.
   function _frzWireMentions(ed){

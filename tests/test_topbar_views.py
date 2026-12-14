@@ -112,9 +112,17 @@ def test_self_topbar_views_only_touches_the_caller(client, team, admin_headers):
 
 
 def test_self_topbar_views_unknown_caller_404(client, team):
-    # a token for a username not in the roster cannot write a preference (no phantom record created)
-    assert client.post("/api/users/self/topbar-views", json={"enabled": True},
-                       headers=_hdr(team, "ghost", "viewer")).status_code == 404
+    # a token for a username not in the roster cannot write a preference (no phantom record created).
+    # SEC-STAGE1 S1: such a token is now refused at sign-in level (401) before the route runs.
+    hdr = _hdr(team, "ghost", "viewer")
+    with server.db(team) as c:
+        users = json.loads(c.execute("SELECT value FROM config WHERE key='users'").fetchone()["value"])
+        c.execute("UPDATE config SET value=? WHERE key='users'",
+                  (json.dumps([u for u in users if u.get("username") != "ghost"]),))
+    assert client.post("/api/users/self/topbar-views", json={"enabled": True}, headers=hdr).status_code == 401
+    with server.db(team) as c:
+        users = json.loads(c.execute("SELECT value FROM config WHERE key='users'").fetchone()["value"])
+    assert not any(u.get("username") == "ghost" for u in users)
 
 
 def test_self_topbar_toggle_client_wired():
