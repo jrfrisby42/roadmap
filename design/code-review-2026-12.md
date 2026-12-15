@@ -103,7 +103,9 @@ Also reported, not in Stage 1 (later or backlog):
 
 ## Stage 2 - lost edits / data integrity
 
-- [ ] **D1. `db()` reads outside the write lock (verified).** Deferred isolation; the
+Built on branch `stage2-lost-edits` (2026-12-15), not yet deployed - held for an outside review. Tests: `tests/test_stage2_lost_edits.py` (20; 18 fail on the old code, including the three real races).
+
+- [x] **D1. `db()` reads outside the write lock (verified).** Deferred isolation; the
   SELECT runs before any transaction, the lock is taken at the first UPDATE. ~15 of
   48 `_save_project` sites take `BEGIN IMMEDIATE`. Lost-update cases: checklist tick
   (also leaves indexed columns stale), parallel attachment records, users-array
@@ -111,22 +113,25 @@ Also reported, not in Stage 1 (later or backlog):
   spawn (two successors), `update_project` 409 check-then-act + stale
   `SERVER_OWNED_FIELDS` restore, reporter edit, `firstResponseAt` on comment.
   Fix: `db(team, immediate=True)` on read-modify-write paths, or `json_set`.
-- [ ] **D2. One bad tenant DB stops every Org (verified).** `boot()` calls
+  Done: 64 locked blocks; the split read/write users-array writers, recurrence spawn, Jira re-parent,
+  assignee-map seed and sprint mirror read + write under one lock. Planning-session draft/lock routes left
+  (Stage 4 candidate).
+- [x] **D2. One bad tenant DB stops every Org (verified).** `boot()` calls
   `init_team_db` per tenant with no try/except.
-- [ ] **D3. Bulk edit skips `update_project` rules.** Editor can bulk-set Released;
+- [x] **D3. Bulk edit skips `update_project` rules.** Editor can bulk-set Released;
   no `completedAt`/`firstResponseAt`/SLA/rollup/notifications; assignee not resolved.
-- [ ] **D4. Recurring items are released by the browser (verified).**
+- [x] **D4. Recurring items are released by the browser (verified).**
   roadmap.html ~13629 auto-releases overdue recurring items and spawns the next
   cycle on every page load, from every open tab. Move to the server sync timer.
-- [ ] **D5. JSON import renumbers every item**, breaking parent/requires, comments,
+- [x] **D5. JSON import renumbers every item**, breaking parent/requires, comments,
   watchers, attachments, baselines; config written in separate transactions.
-- [ ] **D6. "Create Jira issue" has no idempotency**; a timeout + retry makes a second
+- [x] **D6. "Create Jira issue" has no idempotency**; a timeout + retry makes a second
   issue that autolink can't match.
-- [ ] Others: rollup sync parses the whole Org under the write lock on every
+- [x] Also done: indexes on `comments(item_id)` / `activities(item_id)`; the rate limiter dict has a lock.
+- [ ] Others (open): rollup sync parses the whole Org under the write lock on every
   status/date save; bulk Jira sync is serial and swallows errors; the 5-minute
-  `--sync-jira` CLI re-runs all import-time boot work; rate limiter dict isn't
-  thread-safe; no indexes on `comments(item_id)` / `activities(item_id)`; no size caps
-  on stored text; digest/exec-deck timers can double-send after downtime.
+  `--sync-jira` CLI re-runs all import-time boot work; no size caps on stored text;
+  digest/exec-deck timers can double-send after downtime.
 - Test gaps: only two tests exercise real concurrency.
 
 ## Stage 3 - dead code (no user impact, ~1,000 lines)
