@@ -324,7 +324,7 @@ def test_created_issue_carries_the_flow_item_marker(client, team, admin_headers,
                     json={"item_id": pid, "item_name": "Make it", "project_key": "FRAZ"})
     assert r.status_code == 200 and r.json()["key"] == "FRAZ-101"
     props = fake_jira["posts"][0]["properties"]
-    assert props == [{"key": "flow.item", "value": {"team": team, "item": str(pid)}}]
+    assert props == [{"key": "flow.item", "value": {"team": team, "item": str(pid), "type": "Task"}}]
     assert _blob(team, pid)["jiraTickets"] == ["FRAZ-101"]
 
 
