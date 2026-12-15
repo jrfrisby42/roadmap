@@ -8218,7 +8218,8 @@ async function createJiraIssueFromModalForItem(p){
     const result = await API.post('/api/jira/create-issue', {
       item_id: p.id, item_name: p.name, description: desc,
       project_key: projectKey, issue_type: issueType,
-      username: getUsername(), roadmap_base_url: location.origin
+      username: getUsername(), roadmap_base_url: location.origin,
+      known_keys: p.jiraTickets || []   // review #8: an issue already on the item is never "reused" for a new create
     });
     // Immediately persist ticket to item (D6: a retried create can return a key the item already has)
     if(!(p.jiraTickets||[]).includes(result.key)) p.jiraTickets = [...(p.jiraTickets||[]), result.key];
@@ -10244,6 +10245,7 @@ document.getElementById('exportDataBtn')?.addEventListener('click', ()=>{
   const payload = {
     _version: 1,
     _exported: new Date().toISOString(),
+    _team: activeTeamSlug(),   // review #7: the import knows whether the file comes from this Org
     projects,
     developers,
     statuses,
@@ -10352,7 +10354,8 @@ document.getElementById('importFileInput')?.addEventListener('change', e=>{
 
       // Save everything via API import endpoint
       try {
-        await API.post('/api/import', { projects, developers, statuses, delayReasons, products, users });
+        await API.post('/api/import', { projects, developers, statuses, delayReasons, products, users,
+                                        sourceTeam: typeof data._team === 'string' ? data._team : null });
       } catch(e){ 
         status.textContent = '! Import failed on server: ' + e.message;
         status.style.color = 'var(--accent2)';
