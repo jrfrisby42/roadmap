@@ -9,6 +9,9 @@ Jira is mocked throughout; no network.
 import json
 
 import server
+import pytest
+
+pytestmark = pytest.mark.usefixtures("jira_mapped")   # SEC-STAGE1 S5: links must be in a mapped Jira project
 
 CTX = {"type_rev": {"Story": "Story"}, "status_eff": {"New": "New"}, "overlay": {},
        "proj_rev": {"FRAZ": "Fraznet"}, "pods": [], "assignee_map": {}, "released": set(),

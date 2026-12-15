@@ -676,7 +676,8 @@ def require_auth(authorization: Optional[str] = Header(None),
             cur_gen = None                      # None = lookup failed -> skip the generation check (fail-open)
             if urec is not _AUTH_LOOKUP_FAILED:
                 if urec is None:
-                    raise HTTPException(401, "This account no longer exists. Please contact an admin.")
+                    raise HTTPException(401, "Your username was changed or your account was removed. "
+                                             "Sign in again, or ask an admin for your username.")
                 # T2: honor revocation on EXISTING tokens - a revoked user's live token dies immediately.
                 if urec.get("revokedAt"):
                     raise HTTPException(401, "Account access has been revoked. Please contact an admin.")
@@ -6198,6 +6199,8 @@ def create_project(body: dict, auth: dict = Depends(require_role("admin", "edito
     _pending_atts = body.pop("pendingAttachments", None)
     _pending_links = body.pop("pendingLinks", None)   # PRECREATE-LINKS-1: consumed + validated post-insert, never blob-seeded (extLinks stays server-owned/stripped above)
     with db(team) as c:
+        if body.get("jiraTickets"):
+            _jira_check_added_links(team, c, [], body["jiraTickets"])   # SEC-STAGE1 S5: mapped projects only
         if "assignee" in body:
             body["assignee"] = _resolve_assignee(c, body.get("assignee"))   # display name -> username (import/API safety)
         _bucket_item_owner(c, body)   # owner bucketing: fill a blank owner from the assignee's pod
@@ -6351,6 +6354,8 @@ def update_project(pid: int, body: dict, background: BackgroundTasks = None,
                 "currentUpdatedTs": row["updated_ts"],
                 "current": current,
             })
+        if "jiraTickets" in body:   # SEC-STAGE1 S5: a newly linked key must be in a mapped Jira project
+            _jira_check_added_links(team, c, old.get("jiraTickets"), body["jiraTickets"])
 
         # POLISH-2: an item in a reserved terminal status (Transferred/Duplicate) is status-locked -
         # only the dedicated flows move it. Refuse a picker/inline/modal status CHANGE (other field
@@ -7124,14 +7129,16 @@ VALID_KEYS = {"developers","statuses","delayReasons","products","users","types",
               # unselected type (Option B). Admin-editable beside the project mapping; "" = inert.
               "jiraSprintBoardId"}
 
-def _guard_users_write(team: str, body, caller: str) -> list:
+def _guard_users_write(team: str, body, caller: str):
     """H3 + SEC-STAGE1 S3: the server-side rules for ANY write of the whole `users` array (the generic
     config PUT and the JSON import). Mutates `body` in place (server-owned fields restored, passwords
     hashed, primary-admin / other-admin protections applied) and raises HTTPException on a refused
-    change. Returns the usernames whose password changed (their sessions were ended)."""
+    change. Returns (usernames whose password changed - their sessions were ended, {old: new} renames)."""
     if not isinstance(body, list):
         raise HTTPException(422, "users must be a list")
     pw_changed = []
+    renamed = {}
+    body_names = {u.get("username", "") for u in body if isinstance(u, dict)}
     with db(team) as c:
         row = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
     existing = {u["username"]: u for u in json.loads(row["value"])} if row else {}
@@ -7147,6 +7154,18 @@ def _guard_users_write(team: str, body, caller: str) -> list:
             raise HTTPException(422, "Each user must be an object")
         uname = u.get("username","")
         prev = existing.get(uname)
+        prev_name = uname
+        # USER-RENAME-1: the Users form marks a renamed record with `_renamedFrom` (transient, never stored),
+        # so the person keeps their password, Microsoft link, session generation and protections. Without it
+        # the new name read as a brand-new user (no password) and the old name as a deletion.
+        old = u.pop("_renamedFrom", None)
+        if prev is None and isinstance(old, str) and old in existing and old not in body_names and old not in renamed:
+            prev, prev_name = existing[old], old
+            if prev.get("builtin"):
+                raise HTTPException(403, "The primary admin account cannot be renamed")
+            if not caller_is_primary and prev.get("role") == "admin" and old != caller:
+                raise HTTPException(403, "Only the primary admin can rename another admin")
+            renamed[old] = uname
         # The `builtin` (primary-admin) flag is server-owned and immutable via this
         # route: inherit it from the stored record, default False for new users.
         # (Blocks self-promotion to primary and clearing the primary's flag.)
@@ -7189,7 +7208,7 @@ def _guard_users_write(team: str, body, caller: str) -> list:
         # Microsoft sign-in links an account by it - so changing it was a takeover path. Demote-then-reset
         # (demote an admin in one save, then set their password as a non-admin in the next) is closed by
         # refusing the role change.
-        if not caller_is_primary and prev and uname != caller:
+        if not caller_is_primary and prev and prev_name != caller:
             if prev.get("builtin"):
                 u["password"] = prev.get("password")
                 u["role"] = prev.get("role", "admin")
@@ -7220,12 +7239,18 @@ def _guard_users_write(team: str, body, caller: str) -> list:
             if key_l in seen_emails:
                 raise HTTPException(422, f"Duplicate email '{email}' - emails must be unique per team")
             seen_emails[key_l] = uname
-    # A non-primary admin cannot remove the primary admin by omitting them.
+    # A non-primary admin cannot remove the primary admin, or another admin, by omitting them. (Removing an
+    # admin and adding them back under the same name in a later save was a way round the email/password
+    # rules above.)
     if not caller_is_primary:
-        primary = next((un for un, u in existing.items() if u.get("builtin")), None)
-        if primary and primary not in {u.get("username", "") for u in body}:
-            raise HTTPException(403, "The primary admin account cannot be removed")
-    return pw_changed
+        for un, ex in existing.items():
+            if un in body_names or un in renamed:
+                continue
+            if ex.get("builtin"):
+                raise HTTPException(403, "The primary admin account cannot be removed")
+            if ex.get("role") == "admin" and un != caller:
+                raise HTTPException(403, "Only the primary admin can remove another admin")
+    return pw_changed, renamed
 
 
 @app.put("/api/config/{key}")
@@ -7236,12 +7261,16 @@ def set_config(key: str, response: Response, body = Body(...), username: str = "
     if key not in VALID_KEYS:
         raise HTTPException(400, f"Unknown key: {key}")
     if key == "users":
-        pw_changed = _guard_users_write(team, body, auth["username"])
-        if auth["username"] in pw_changed:
-            # The caller changed their OWN password in the Users list: keep this session alive with a
-            # fresh-generation token (adopted by API._adoptRenewal), the rest of their sessions end.
-            me = next((u for u in body if u.get("username") == auth["username"]), {})
-            response.headers["X-Renew-Token"] = create_token(team, auth["username"], me.get("role", auth["role"]),
+        pw_changed, renamed = _guard_users_write(team, body, auth["username"])
+        for _old, _new in renamed.items():
+            write_audit(team, "user:rename", username, changes={"from": _old, "to": _new})
+        me_name = renamed.get(auth["username"], auth["username"])
+        if me_name in pw_changed or auth["username"] in renamed:
+            # The caller changed their OWN password and/or renamed themselves in the Users list: keep this
+            # session alive with a token for their current name + generation (adopted by
+            # API._adoptRenewal); the rest of their sessions end.
+            me = next((u for u in body if u.get("username") == me_name), {})
+            response.headers["X-Renew-Token"] = create_token(team, me_name, me.get("role", auth["role"]),
                                                              int(me.get("tokenGen") or 0))
     # Team Admin lockout guard, SERVER-AUTHORITATIVE (was UI-only at 5.8.0, which a direct
     # PUT enabledViews ["admin"] slipped past, disabling every view). enabledViews is an allowlist
@@ -10406,6 +10435,57 @@ def _jira_key(key) -> str:
         raise HTTPException(400, f"Not a Jira issue key: {str(key)[:40]!r}")
     return k
 
+def _jira_mapped_projects(team: str, c=None):
+    """The Organization's mapped Jira project keys (jiraProjectMapping values), or None when Jira is
+    switched off for it. Pass `c` to read on an open connection."""
+    if c is None:
+        with db(team) as c2:
+            return _jira_mapped_projects(team, c2)
+    row = c.execute("SELECT value FROM config WHERE key='jiraEnabled'").fetchone()
+    try:
+        if row and json.loads(row["value"]) is False:
+            return None
+    except Exception:
+        pass
+    prow = c.execute("SELECT value FROM config WHERE key='jiraProjectMapping'").fetchone()
+    try:
+        pmap = json.loads(prow["value"]) if prow else {}
+    except Exception:
+        pmap = {}
+    return {str(v).strip().upper() for v in (pmap.values() if isinstance(pmap, dict) else []) if v}
+
+def _jira_unmapped(keys, mapped) -> list:
+    """The keys (as given) that are not a well-formed key in one of the `mapped` projects."""
+    out = []
+    for t in keys or []:
+        k = str(t or "").strip().upper()
+        if not _JIRA_KEY_RE.match(k) or k.split("-", 1)[0] not in (mapped or set()):
+            out.append(str(t))
+    return out
+
+def _jira_mapped_key(team: str, key) -> str:
+    """SEC-STAGE1 S5 (J.R. 2026-12-15: mapped projects only): a NEW link to a Jira issue must be in one of
+    the Organization's mapped Jira projects. Linking is what puts an issue in scope for the proxy routes,
+    so without this any editor could link an issue from any project and then read or edit it."""
+    k = _jira_key(key)
+    if _jira_unmapped([k], _jira_mapped_projects(team)):
+        raise HTTPException(403, f"{k} is not in one of this Organization's mapped Jira projects")
+    return k
+
+def _jira_check_added_links(team: str, c, before, after):
+    """S5: the keys an item save ADDS to jiraTickets must be in the Organization's mapped Jira projects.
+    Keys already on the item (older links) are kept as they are."""
+    if not isinstance(after, list):
+        return
+    had = {str(t or "").strip().upper() for t in (before or [])}
+    added = [t for t in after if str(t or "").strip().upper() not in had]
+    if not added:
+        return
+    bad = _jira_unmapped(added, _jira_mapped_projects(team, c))
+    if bad:
+        raise HTTPException(403, f"{', '.join(bad[:5])} {'is' if len(bad) == 1 else 'are'} not in one of "
+                                 "this Organization's mapped Jira projects")
+
 def _jira_keys_in_scope(team: str, keys) -> set:
     """The subset of (already validated) issue keys the Organization may use: Jira is not switched off
     for it, and each key's project is one of its mapped Jira projects or one of its items links the key."""
@@ -10413,18 +10493,9 @@ def _jira_keys_in_scope(team: str, keys) -> set:
     if not keys:
         return set()
     with db(team) as c:
-        row = c.execute("SELECT value FROM config WHERE key='jiraEnabled'").fetchone()
-        try:
-            if row and json.loads(row["value"]) is False:
-                return set()
-        except Exception:
-            pass
-        prow = c.execute("SELECT value FROM config WHERE key='jiraProjectMapping'").fetchone()
-        try:
-            pmap = json.loads(prow["value"]) if prow else {}
-        except Exception:
-            pmap = {}
-        mapped = {str(v).strip().upper() for v in (pmap.values() if isinstance(pmap, dict) else []) if v}
+        mapped = _jira_mapped_projects(team, c)
+        if mapped is None:
+            return set()
         ok = {k for k in keys if k.split("-", 1)[0] in mapped}
         rest = [k for k in keys if k not in ok]
         if rest:
@@ -12001,6 +12072,10 @@ def create_jira_issue(body: dict = Body(...),
     username     = body.get("username","")
 
     if not project_key: raise HTTPException(400, "project_key required")
+    # SEC-STAGE1 S5: only in one of the Org's mapped Jira projects (the new key is linked to the item).
+    project_key = str(project_key).strip().upper()
+    if project_key not in (_jira_mapped_projects(team) or set()):
+        raise HTTPException(403, f"{project_key} is not one of this Organization's mapped Jira projects")
 
     # JIRA-REPORTER-1: who the issue is for. The launcher is the signed-in user (never the body's
     # username, which a client could set). The requester is the item's own reporter - a portal email,
@@ -12220,7 +12295,7 @@ def link_jira_issue(body: dict = Body(...),
     item_name= body.get("item_name","")
     username = _audit_actor(body.get("username"), auth)
     if not ticket: raise HTTPException(400, "ticket required")
-    ticket = _jira_key(ticket)   # SEC-STAGE1 S5: a real key only (it goes into Jira URL paths)
+    ticket = _jira_mapped_key(team, ticket)   # SEC-STAGE1 S5: a real key, in one of the Org's mapped Jira projects
 
     # Duplicate check - scan all items
     existing_map = _get_all_jira_tickets(team)

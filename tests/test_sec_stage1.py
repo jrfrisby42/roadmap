@@ -83,7 +83,7 @@ def test_deleted_user_token_is_refused(client, team):
     _set_users(team, [u for u in _users(team) if u["username"] != "viewer1"])
     r = client.get("/api/jira/status", headers=hdr)
     assert r.status_code == 401
-    assert "no longer exists" in r.json()["detail"]
+    assert "account was removed" in r.json()["detail"]
 
 
 def test_renewal_carries_the_stored_role(client, team):
@@ -258,6 +258,81 @@ def test_export_password_hashes_only_for_primary_admin(client, team):
     assert theirs["_meta"].get("passwordsOmitted") is True
 
 
+def test_non_primary_admin_cannot_remove_another_admin(client, team):
+    """Removing an admin, then adding them back under the same name with a new email/password, was a way
+    round the rules above."""
+    _add_admin(team, "admin2")
+    _add_admin(team, "admin3", email="three@frazil.com")
+    body = [u for u in _form_users(team) if u["username"] != "admin3"]
+    r = client.put("/api/config/users", headers=_hdr(team, "admin2", "admin"), json=body)
+    assert r.status_code == 403 and "remove another admin" in r.json()["detail"]
+    assert _user(team, "admin3")["email"] == "three@frazil.com"
+    # the primary admin may; a non-primary admin may still remove a non-admin
+    assert client.put("/api/config/users", headers=_hdr(team, "admin2", "admin"),
+                      json=[u for u in _form_users(team) if u["username"] != "viewer1"]).status_code == 200
+    assert client.put("/api/config/users", headers=_hdr(team, "admin", "admin"), json=body).status_code == 200
+    assert not any(u["username"] == "admin3" for u in _users(team))
+
+
+# ── USER-RENAME-1: a rename keeps the person ──────────────────────────────────
+
+def _rename(body, old, new):
+    u = next(u for u in body if u["username"] == old)
+    u["username"] = new
+    u["_renamedFrom"] = old
+    return body
+
+
+def test_rename_keeps_password_link_and_generation(client, team):
+    users = _users(team)
+    ed = next(u for u in users if u["username"] == "editor1")
+    ed.update(password=server.hash_password("secret99"), tokenGen=3, entraOid="oid-1")
+    _set_users(team, users)
+    r = client.put("/api/config/users", headers=_hdr(team, "admin", "admin"),
+                   json=_rename(_form_users(team), "editor1", "ed.one"))
+    assert r.status_code == 200
+    u = _user(team, "ed.one")
+    assert u["password"] == ed["password"] and u["tokenGen"] == 3 and u["entraOid"] == "oid-1"
+    assert "_renamedFrom" not in u and not any(x["username"] == "editor1" for x in _users(team))
+    with server.db(team) as c:
+        row = c.execute("SELECT changes FROM audit_log WHERE action='user:rename'").fetchone()
+    assert row and "ed.one" in row["changes"]
+
+
+def test_self_rename_keeps_this_session(client, team):
+    _add_admin(team, "admin2")
+    hdr = _hdr(team, "admin2", "admin")
+    r = client.put("/api/config/users", headers=hdr, json=_rename(_form_users(team), "admin2", "admin.two"))
+    assert r.status_code == 200
+    fresh = r.headers.get("X-Renew-Token")
+    assert fresh and server.decode_token(fresh)["username"] == "admin.two"
+    assert client.get("/api/jira/status", headers={"Authorization": f"Bearer {fresh}", "X-Team": team}).status_code == 200
+    r = client.get("/api/jira/status", headers=hdr)        # the old name's token is gone
+    assert r.status_code == 401 and "username was changed" in r.json()["detail"]
+
+
+def test_non_primary_admin_cannot_rename_another_admin_or_the_primary(client, team):
+    _add_admin(team, "admin2")
+    _add_admin(team, "admin3")
+    h = _hdr(team, "admin2", "admin")
+    r = client.put("/api/config/users", headers=h, json=_rename(_form_users(team), "admin3", "admin3b"))
+    assert r.status_code == 403 and "rename another admin" in r.json()["detail"]
+    r = client.put("/api/config/users", headers=h, json=_rename(_form_users(team), "admin", "boss"))
+    assert r.status_code == 403
+    assert {"admin", "admin3"} <= {u["username"] for u in _users(team)}
+
+
+def test_renamed_admin_keeps_the_other_admin_rules(client, team):
+    """The primary admin may rename an admin; a non-primary admin still cannot then change their email."""
+    _add_admin(team, "admin2")
+    _add_admin(team, "admin3", email="three@frazil.com")
+    assert client.put("/api/config/users", headers=_hdr(team, "admin", "admin"),
+                      json=_rename(_form_users(team), "admin3", "admin3b")).status_code == 200
+    body = _form_users(team)
+    next(u for u in body if u["username"] == "admin3b")["email"] = "attacker@evil.example"
+    assert client.put("/api/config/users", headers=_hdr(team, "admin2", "admin"), json=body).status_code == 403
+
+
 # ── S5: Jira proxy keys + Organization scope ──────────────────────────────────
 
 class _Resp:
@@ -344,6 +419,39 @@ def test_link_issue_requires_a_real_key(client, team, jira_on):
     r = client.post("/api/jira/link-issue", headers=_hdr(team, "admin", "admin"),
                     json={"ticket": "FRAZ-1?expand=x", "item_id": 1})
     assert r.status_code == 400
+
+
+def test_link_issue_only_in_mapped_projects(client, team, jira_on):
+    """J.R. 2026-12-15: a new link must be in a mapped Jira project (linking is what puts an issue in scope)."""
+    with server.db(team) as c:
+        pid = server._insert_project(c, {"name": "Item"})
+    r = client.post("/api/jira/link-issue", headers=_hdr(team, "editor1", "editor"),
+                    json={"ticket": "HR-9", "item_id": pid})
+    assert r.status_code == 403 and "mapped Jira projects" in r.json()["detail"]
+    assert jira_on == []                                      # not even read
+    assert client.post("/api/jira/link-issue", headers=_hdr(team, "editor1", "editor"),
+                       json={"ticket": "FRAZ-9", "item_id": pid}).status_code == 200
+
+
+def test_item_save_cannot_add_an_unmapped_key(client, team, jira_on):
+    ed = _hdr(team, "editor1", "editor")
+    with server.db(team) as c:
+        pid = server._insert_project(c, {"name": "Legacy", "status": "New", "jiraTickets": ["OPS-5"]})
+    item = next(p for p in client.get("/api/all", headers=ed).json()["projects"] if p["id"] == pid)
+    r = client.put(f"/api/projects/{pid}", headers=ed, json={**item, "jiraTickets": ["OPS-5", "HR-9"]})
+    assert r.status_code == 403 and "HR-9" in r.json()["detail"]
+    r = client.put(f"/api/projects/{pid}", headers=ed, json={**item, "jiraTickets": ["OPS-5", "FRAZ-3"], "name": "x"})
+    assert r.status_code == 200                               # an older link is kept; a mapped one is added
+    r = client.post("/api/projects", headers=ed, json={"name": "New", "status": "New", "jiraTickets": ["HR-1"]})
+    assert r.status_code == 403
+    assert client.get("/api/jira/issue/HR-9", headers=ed).status_code == 403
+
+
+def test_create_issue_only_in_mapped_projects(client, team, jira_on):
+    r = client.post("/api/jira/create-issue", headers=_hdr(team, "editor1", "editor"),
+                    json={"project_key": "HR", "issue_type": "Task", "item_name": "x"})
+    assert r.status_code == 403
+    assert jira_on == []
 
 
 # ── S6 / S7 ───────────────────────────────────────────────────────────────────

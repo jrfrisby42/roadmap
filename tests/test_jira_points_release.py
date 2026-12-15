@@ -8,6 +8,9 @@ import json
 from datetime import datetime
 
 import server
+import pytest
+
+pytestmark = pytest.mark.usefixtures("jira_mapped")   # SEC-STAGE1 S5: links must be in a mapped Jira project
 
 STATUSES = ["New", "In Progress", "Released"]
 CTX = {"type_rev": {"Story": "Story"}, "status_eff": {"In Dev": "In Progress", "In Prod": "Released"}, "overlay": {},

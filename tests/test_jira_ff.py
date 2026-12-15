@@ -6,6 +6,9 @@ Jira is blanked in the test env, so these monkeypatch `jira_configured` and
 import json
 
 import server
+import pytest
+
+pytestmark = pytest.mark.usefixtures("jira_mapped")   # SEC-STAGE1 S5: links must be in a mapped Jira project
 
 
 def _create(client, headers, **fields):

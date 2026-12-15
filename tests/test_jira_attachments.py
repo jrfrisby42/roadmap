@@ -11,6 +11,8 @@ import json
 import pytest
 import server
 
+pytestmark = pytest.mark.usefixtures("jira_mapped")   # SEC-STAGE1 S5: links must be in a mapped Jira project
+
 
 def _mk(client, headers, **extra):
     body = {"name": "Item", "status": "Planned"}

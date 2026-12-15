@@ -11,6 +11,9 @@ import json
 from fastapi import HTTPException
 
 import server
+import pytest
+
+pytestmark = pytest.mark.usefixtures("jira_mapped")   # SEC-STAGE1 S5: links must be in a mapped Jira project
 
 FRAZ_TYPES = [{"id": "10000", "name": "Epic"}, {"id": "10001", "name": "Story"},
               {"id": "10002", "name": "Task"}, {"id": "10017", "name": "Feature Request", "subtask": True}]

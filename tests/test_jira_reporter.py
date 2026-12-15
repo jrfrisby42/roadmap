@@ -10,6 +10,9 @@ from fastapi import HTTPException
 
 import server
 from urllib.parse import unquote
+import pytest
+
+pytestmark = pytest.mark.usefixtures("jira_mapped")   # SEC-STAGE1 S5: links must be in a mapped Jira project
 
 ACCOUNTS = {"amy@x.com": "acc-amy", "admin@x.com": "acc-admin"}
 

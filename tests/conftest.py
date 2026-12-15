@@ -79,6 +79,27 @@ def client():
     return TestClient(server.app)
 
 
+# ── SEC-STAGE1 S5: Jira links must be in a mapped Jira project ──────────────────
+# A new Jira link (link-issue, create-issue, an item save adding to jiraTickets) must be in one of the
+# Org's mapped Jira projects. Test files that link made-up keys opt in with
+# `pytestmark = pytest.mark.usefixtures("jira_mapped")`; everything else keeps the strict empty mapping.
+JIRA_TEST_PROJECTS = ("FRAZ", "FRZ", "HS", "PROJ")
+
+
+@pytest.fixture
+def jira_mapped(team):
+    """Map the Jira projects the Jira test files use (FRAZ, FRZ, HS, PROJ) for this test's team."""
+    with server.db(team) as c:
+        row = c.execute("SELECT value FROM config WHERE key='jiraProjectMapping'").fetchone()
+        cur = _json.loads(row["value"]) if row else {}
+        for k in JIRA_TEST_PROJECTS:
+            if k not in cur.values():
+                cur["_test_" + k] = k
+        c.execute("INSERT INTO config(key,value) VALUES('jiraProjectMapping',?) "
+                  "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (_json.dumps(cur),))
+    return team
+
+
 @pytest.fixture
 def team():
     """Create a fresh, uniquely-named team and return its slug.

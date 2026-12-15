@@ -3,6 +3,9 @@ pull's status overlay). Table rows {upTo, weeks}, OFF by default; the developmen
 import json
 
 import server
+import pytest
+
+pytestmark = pytest.mark.usefixtures("jira_mapped")   # SEC-STAGE1 S5: links must be in a mapped Jira project
 
 PE = {"enabled": True, "rows": [{"upTo": 2, "weeks": 0.142857}, {"upTo": 3, "weeks": 0.428571}, {"upTo": 5, "weeks": 1},
                                 {"upTo": 7, "weeks": 2}, {"upTo": None, "weeks": 3}]}

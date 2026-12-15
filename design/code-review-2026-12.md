@@ -62,6 +62,23 @@ on the old code); `conftest.py` now registers a missing user when a test mints a
   html2canvas (cdnjs) load with no `integrity`. Fix: SRI on both. Tiptap via esm.sh
   can't take SRI without self-hosting (deferred).
 
+Review follow-up (2026-12-15), fixed on the same branch:
+- [x] **S5 bypass.** Linking an issue put it in scope, and link-issue / item saves took
+  any key, so an editor could link `HR-9` and then read or edit it. J.R.'s rule: a new
+  link (link-issue, create-issue, an item save adding to `jiraTickets`) must be in a
+  mapped Jira project; older links stay. The client checks the key before linking too.
+- [x] **S3 bypass.** A non-primary admin could remove another admin and add them back
+  with a new email/password. Now only the primary admin can remove or rename another admin.
+- [x] **Renames (USER-RENAME-1).** A Users-form rename read as a new user plus a
+  deletion: the person lost their password, Microsoft link and session generation, and
+  (after S1) was signed out with a confusing message. The form now sends `_renamedFrom`;
+  the server keeps the record's server-owned fields, applies the admin rules, audits
+  `user:rename`, and a self-rename gets a token for the new name.
+- [x] **Delete order.** Item delete now deletes the linked Jira issues first, while the
+  link still puts them in scope, and the toast names any that failed.
+- [ ] Left for later: the conftest shim also wraps the server's own `create_token` calls
+  (tests should seed users through a helper instead).
+
 Also reported, not in Stage 1 (later or backlog):
 - Portal confirmation email can mail any address (`/api/intake/{team}` with empty
   `intakeDomains`, `/api/intake-track`): needs Turnstile on intake-track + a

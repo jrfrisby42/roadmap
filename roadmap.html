@@ -8037,6 +8037,22 @@ function removeJiraTicket(i){
   renderJiraList();
 }
 
+// SEC-STAGE1 S5: delete an item's linked Jira issues, one at a time, BEFORE the item itself (the server
+// only lets an Org touch issues in its mapped Jira projects or linked to its items, so once the item is
+// gone an older link to another project would be refused). Returns "KEY (reason)" for each one that failed.
+async function _deleteJiraIssues(keys){
+  const failed = [];
+  for(const t of (keys||[])){
+    try { await API.del('/api/jira/issue/'+encodeURIComponent(t)); }
+    catch(e){ failed.push(t + (e && e.message ? ' ('+e.message+')' : '')); }
+  }
+  return failed;
+}
+function _deleteJiraIssuesMsg(n, failed){
+  if(!failed.length) return `Deleted item and ${n} Jira issue${n!==1?'s':''}`;
+  return `Deleted item. Could not delete Jira issue${failed.length!==1?'s':''}: ${failed.join(', ')}`;
+}
+
 async function fetchJiraStatuses(tickets){
   if(!jiraConfigured || !tickets.length) return;
   try {
@@ -8095,6 +8111,17 @@ async function addJiraTicket(){
     return;
   }
   if(jiraTickets.includes(val)){ inp.value=''; return; }
+  // SEC-STAGE1 S5: a new link must be in one of this Org's mapped Jira projects (Admin > Jira). The server
+  // refuses anything else too; this just says so before the save.
+  if(jiraConfigured){
+    const _pks = Object.values(window._jiraProjectMappingData||{}).filter(Boolean).map(v=>String(v).trim().toUpperCase());
+    const _pk = val.split('-')[0];
+    if(!_pks.includes(_pk)){
+      inp.style.borderColor = 'var(--accent2)';
+      if(errEl){ errEl.textContent = `${_pk} is not one of this Organization's mapped Jira projects` + (_pks.length ? ` (${_pks.join(', ')})` : ''); errEl.style.display=''; }
+      return;
+    }
+  }
   inp.style.borderColor = '';
   if(errEl) errEl.style.display = 'none';
 
@@ -9252,20 +9279,14 @@ document.getElementById('deleteBtn')?.addEventListener('click', async ()=>{
   }
 
   try {
+    // SEC-STAGE1 S5: delete the Jira issues FIRST, while the item still links them (the server only lets
+    // the Org touch issues in its mapped projects or linked to its items).
+    const jiraFailed = deleteJiraTickets ? await _deleteJiraIssues(p.jiraTickets) : [];
     await API.del('/api/projects/' + editingId + '?username=' + encodeURIComponent(getUsername()));
     projects = projects.filter(x=>x.id!==editingId);
     document.getElementById('modalBg').classList.remove('open');
     showSaveBadge(); populateDevSelects(); render();
-
-    // Optionally delete Jira issues
-    if(deleteJiraTickets && p?.jiraTickets?.length){
-      for(const t of p.jiraTickets){
-        API.del('/api/jira/issue/'+t).catch(e => {
-          showToast(`Could not delete Jira issue ${t}: ${e.message}`);
-        });
-      }
-      showToast(`Deleted item and ${p.jiraTickets.length} Jira issue${p.jiraTickets.length!==1?'s':''}`);
-    }
+    if(deleteJiraTickets) showToast(_deleteJiraIssuesMsg(p.jiraTickets.length, jiraFailed), jiraFailed.length ? 'error' : 'success');
   } catch(e){ alert('Delete failed: ' + e.message); }
 });
 
@@ -10511,13 +10532,17 @@ async function saveEditUser(i){
     nameEl.title='Username already taken'; return;
   }
   const oldName = users[i].username;
+  const before = JSON.parse(JSON.stringify(users[i]));   // restored if the server refuses the save
   const isBuiltinUser = users[i].builtin === true;
   const isTargetAdminUser  = (users[i].role || 'viewer') === 'admin';
   const isPrimaryAdminNow  = isAdmin && !!(users.find(u => u.username === getUsername() && u.builtin));
   const canChangePwNow     = (oldName === getUsername()) || (isAdmin && !isTargetAdminUser) || isPrimaryAdminNow;
   // Only update username if not builtin
-  if(!isBuiltinUser && newName) {
+  if(!isBuiltinUser && newName && newName !== oldName) {
     users[i].username = newName;
+    // USER-RENAME-1: tells the server this is the same person (keeps their password, Microsoft link and
+    // session rules); it is never stored.
+    users[i]._renamedFrom = oldName;
   }
   users[i].role        = newRole;
   users[i].ownerFilter = newRole === 'viewer' ? '' : newOwner;   // owner pod: admins + editors can hold one; viewers cannot
@@ -10541,16 +10566,25 @@ async function saveEditUser(i){
       }
     } catch(e){ alert('Password error: ' + (e.message || String(e))); return; }
   }
-  // If admin renamed their own account, update session and re-stamp login time
-  if(oldName === getUsername()){
+  const renamedSelf = oldName === getUsername() && users[i].username !== oldName;
+  try { await saveConfig('users', users); }
+  catch(e){
+    users[i] = before;
+    alert('Could not save user: ' + (e.message || String(e)));
+    renderUserList(); return;
+  }
+  delete users[i]._renamedFrom;
+  // An admin who renamed their own account: the server sent a token for the new name (adopted by
+  // API._adoptRenewal); point the rest of the session at the new name too.
+  if(renamedSelf){
     currentUser = newName;
     try {
       localStorage.setItem('frazil_rm_user', newName);
       localStorage.setItem('frazil_rm_login_ts', String(Date.now()));
+      var tm = localStorage.getItem('frazil_rm_team') || '';
+      var m = _loadSessions(); if(tm && m[tm]){ m[tm].username = newName; _saveSessions(m); }
     } catch(e){}
   }
-  try { await saveConfig('users', users); }
-  catch(e){ alert('Could not save user: ' + (e.message || String(e))); return; }
   renderUserList();
 }
 
@@ -10621,7 +10655,13 @@ function deleteUser(i){
   if(u.builtin){ alert('The built-in admin account cannot be deleted.'); return; }
   if(!confirm(`Delete user "${u.username}"?`)) return;
   users.splice(i, 1);
-  saveConfig('users', users); renderUserList();
+  renderUserList();
+  // The server can refuse (e.g. only the primary admin can remove another admin): put the user back.
+  saveConfig('users', users).catch(e => {
+    users.splice(i, 0, u);
+    renderUserList();
+    alert('Could not delete user: ' + (e.message || String(e)));
+  });
 }
 
 function _toggleNewUserPwMode(){
@@ -19970,12 +20010,11 @@ async function ipDeleteItem(){
   const delJira = tix.length > 0 && confirm(
     `This item has ${tix.length} linked Jira ticket${tix.length!==1?'s':''} (${tix.join(', ')}).\n\nDo you also want to delete the Jira issue${tix.length!==1?'s':''} from Jira?\n\nClick OK to delete from Jira, Cancel to keep them.`);
   try {
+    // SEC-STAGE1 S5: Jira issues first, while the item still links them (see _deleteJiraIssues).
+    const jiraFailed = delJira ? await _deleteJiraIssues(tix) : [];
     await API.del('/api/projects/'+p.id+'?username='+encodeURIComponent(getUsername()));
     const idx = projects.findIndex(x=>x.id===p.id); if(idx>=0) projects.splice(idx,1);
-    if(delJira){
-      for(const t of tix) API.del('/api/jira/issue/'+t).catch(e => { if(typeof showToast==='function') showToast(`Could not delete Jira issue ${t}: ${e.message||e}`,'error'); });
-    }
-    if(typeof showToast==='function') showToast(delJira ? `Deleted item and ${tix.length} Jira issue${tix.length!==1?'s':''}` : 'Item deleted','success');
+    if(typeof showToast==='function') showToast(delJira ? _deleteJiraIssuesMsg(tix.length, jiraFailed) : 'Item deleted', jiraFailed.length ? 'error' : 'success');
     closeItemPage();
     if(viewMode==='list' && typeof renderList==='function') renderList();
     else if(typeof render==='function') render();
