@@ -776,7 +776,16 @@ def _fts_match(q: str):
     return " ".join(f"{t}*" for t in terms) or None
 
 @contextmanager
-def db(team: str):
+def db(team: str, immediate: bool = False):
+    """One connection to the Org's DB, committed on a clean exit, rolled back on an exception.
+
+    D1 (code review 2026-12): SQLite's default (deferred) transaction takes the write lock only at the
+    first INSERT/UPDATE/DELETE, so a block that READS a row or the users array, changes it in Python and
+    writes it back can lose a concurrent edit that landed in between (both workers read v1, both write).
+    Every read-modify-write path passes immediate=True: BEGIN IMMEDIATE takes the write lock before the
+    first read, so the second writer waits (busy_timeout) and then reads the first one's result. Keep
+    network calls (Jira, S3, SES) and bcrypt OUT of an immediate block. Reads through another db()
+    connection are fine inside one (WAL); a WRITE through another connection would wait on this lock."""
     path = team_db_path(team)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     con = sqlite3.connect(path)
@@ -788,6 +797,8 @@ def db(team: str):
     con.execute("PRAGMA busy_timeout=5000")
     # Safe + faster under WAL (fsync on checkpoint, not every commit).
     con.execute("PRAGMA synchronous=NORMAL")
+    if immediate:
+        con.execute("BEGIN IMMEDIATE")
     try:
         yield con
         con.commit()
@@ -1841,6 +1852,8 @@ def _migrate_sprint_snapshots(team: str):
     print(f"[Migration] {team}: backfilled {len(pending)} sprint snapshot(s)")
 
 # ── Boot: ensure 'development' team exists, migrate legacy DB if needed ────────
+BOOT_FAILED: dict = {}   # D2: {team: error} for Orgs whose DB could not be opened/migrated at start-up
+
 def boot():
     os.makedirs(TENANTS_DIR, exist_ok=True)
     dev_dir = os.path.join(TENANTS_DIR, "development")
@@ -1854,22 +1867,34 @@ def boot():
         shutil.copy2(legacy_db, new_db)
         print(f"[Migration] Copied roadmap.db → {new_db}")
 
+    # D2 (code review 2026-12): each Org starts on its own. One damaged or locked DB used to raise out of
+    # boot() at import, so gunicorn never started and EVERY Org was down. Now that Org is logged (and its
+    # requests fail on their own) while the rest come up. BOOT_FAILED lists them for /api/health-style checks.
+    def _boot_one(team, migrate=True):
+        try:
+            init_team_db(team)          # ensure schema (adds new columns e.g. comments.source)
+            if migrate:
+                _migrate_config_keys(team)
+        except Exception as e:
+            BOOT_FAILED[team] = str(e)[:300]
+            log.error(f"[Boot] Organization {team!r} failed to start: {e}")
+            print(f"[Boot] Organization {team!r} failed to start: {e}")
+
     # Also accept existing 'technology' team if it exists (backward compat)
     tech_db = team_db_path("technology")
     if os.path.exists(tech_db):
         tech_dir = os.path.join(TENANTS_DIR, "technology")
         os.makedirs(tech_dir, exist_ok=True)
-        init_team_db("technology")
+        _boot_one("technology", migrate=False)
 
-    init_team_db("development")
+    _boot_one("development", migrate=False)
 
     # Run migration for ALL existing team DBs (catches teams created before new keys were added)
     import os as _os
     for _entry in _os.listdir(TENANTS_DIR):
         _tpath = _os.path.join(TENANTS_DIR, _entry)
         if _os.path.isdir(_tpath) and _os.path.exists(_os.path.join(_tpath, "roadmap.db")):
-            init_team_db(_entry)          # ensure schema (adds new columns e.g. comments.source)
-            _migrate_config_keys(_entry)
+            _boot_one(_entry)
     # NOTE: item-key backfill runs in a separate pass (see _backfill_all_teams_keys
     # below) - boot() executes at import, too early to reference that helper here.
 
@@ -3597,7 +3622,7 @@ def ticket_reply(body: dict = Body(...), request: FRequest = None):
     msg = _strip_tags((body.get("message") or "").strip())[:5000]
     if not msg:
         raise HTTPException(422, "A message is required.")
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         row = c.execute("SELECT data FROM projects WHERE id=?", (pid,)).fetchone()
         if not row:
             raise HTTPException(404, "Ticket not found.")
@@ -3843,8 +3868,13 @@ def login(body: dict = Body(...), request: FRequest = None, response: Response =
         # Force-migrate unhashed password on login attempt
         if hmac.compare_digest(pw, password):
             user["password"] = hash_password(password)
-            with db(team) as c:
-                c.execute("UPDATE config SET value=? WHERE key='users'", (json.dumps(users),))
+            with db(team, immediate=True) as c:   # D1: re-read under the lock, change only this user's password
+                _fr = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
+                _fresh = json.loads(_fr["value"]) if _fr else []
+                for _u in _fresh:
+                    if _u.get("username") == user["username"] and _u.get("password") == pw:
+                        _u["password"] = user["password"]
+                c.execute("UPDATE config SET value=? WHERE key='users'", (json.dumps(_fresh),))
             log.warning(f"[Auth] Auto-hashed plaintext password for user '{username}' in team '{team}'")
             ok = True
         else:
@@ -4052,7 +4082,7 @@ def _sso_match(co, oid: str, emails: set) -> list:
         if not valid_team(team):
             continue
         linked = None
-        with db(team) as c:
+        with db(team, immediate=True) as c:
             row = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
             users = json.loads(row["value"]) if row else []
             u = next((u for u in users if u.get("entraOid") == oid and not u.get("revokedAt")), None)
@@ -4238,17 +4268,17 @@ def change_own_password(body: dict = Body(...), auth: dict = Depends(require_aut
     new_pw   = body.get("password", "")
     if not new_pw or len(new_pw) < 6:
         raise HTTPException(400, "Password must be at least 6 characters")
-    with db(team) as c:
+    hashed = hash_password(new_pw)   # bcrypt before the lock (D1)
+    with db(team, immediate=True) as c:
         row = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
-    if not row:
-        raise HTTPException(404, "User store not found")
-    users = json.loads(row["value"])
-    user = next((u for u in users if u["username"] == username), None)
-    if not user:
-        raise HTTPException(404, "User not found")
-    user["password"] = hash_password(new_pw)
-    _bump_token_gen(user)   # SEC-STAGE1 S2: a new password ends every session (the client logs out after this)
-    with db(team) as c:
+        if not row:
+            raise HTTPException(404, "User store not found")
+        users = json.loads(row["value"])
+        user = next((u for u in users if u["username"] == username), None)
+        if not user:
+            raise HTTPException(404, "User not found")
+        user["password"] = hashed
+        _bump_token_gen(user)   # SEC-STAGE1 S2: a new password ends every session (the client logs out after this)
         c.execute("UPDATE config SET value=? WHERE key='users'", (json.dumps(users),))
     write_audit(team, "password:change", username)
     return {"ok": True}
@@ -4272,7 +4302,7 @@ def set_own_avatar(body: dict = Body(...), auth: dict = Depends(require_auth)):
     body are updated, so a partial save can't wipe the other."""
     team     = auth["team"]
     username = auth["username"]
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         row = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
         if not row:
             raise HTTPException(404, "User store not found")
@@ -4305,7 +4335,7 @@ def set_own_topbar_views(body: dict = Body(...), auth: dict = Depends(require_au
     team     = auth["team"]
     username = auth["username"]
     val      = bool(body.get("enabled"))
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         row = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
         if not row:
             raise HTTPException(404, "User store not found")
@@ -4331,24 +4361,24 @@ def admin_change_user_password(
     new_pw   = body.get("password", "")
     if not new_pw or len(new_pw) < 6:
         raise HTTPException(400, "Password must be at least 6 characters")
-    with db(team) as c:
+    hashed = hash_password(new_pw)   # bcrypt before the lock (D1)
+    with db(team, immediate=True) as c:
         row = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
-    if not row:
-        raise HTTPException(404, "User store not found")
-    users = json.loads(row["value"])
-    # Find the caller - check if they are the builtin primary admin
-    caller_user  = next((u for u in users if u["username"] == caller), None)
-    is_primary   = caller_user and caller_user.get("builtin", False)
-    target_user  = next((u for u in users if u["username"] == target_username), None)
-    if not target_user:
-        raise HTTPException(404, f"User '{target_username}' not found")
-    target_is_admin = target_user.get("role", "viewer") == "admin"
-    # Non-primary admins cannot change other admins' passwords
-    if target_is_admin and not is_primary and caller != target_username:
-        raise HTTPException(403, "Only the primary admin can change another admin's password")
-    target_user["password"] = hash_password(new_pw)
-    new_gen = _bump_token_gen(target_user)   # SEC-STAGE1 S2: the target's existing sessions end
-    with db(team) as c:
+        if not row:
+            raise HTTPException(404, "User store not found")
+        users = json.loads(row["value"])
+        # Find the caller - check if they are the builtin primary admin
+        caller_user  = next((u for u in users if u["username"] == caller), None)
+        is_primary   = caller_user and caller_user.get("builtin", False)
+        target_user  = next((u for u in users if u["username"] == target_username), None)
+        if not target_user:
+            raise HTTPException(404, f"User '{target_username}' not found")
+        target_is_admin = target_user.get("role", "viewer") == "admin"
+        # Non-primary admins cannot change other admins' passwords
+        if target_is_admin and not is_primary and caller != target_username:
+            raise HTTPException(403, "Only the primary admin can change another admin's password")
+        target_user["password"] = hashed
+        new_gen = _bump_token_gen(target_user)   # SEC-STAGE1 S2: the target's existing sessions end
         c.execute("UPDATE config SET value=? WHERE key='users'", (json.dumps(users),))
     if caller == target_username:
         # An admin resetting their OWN password here keeps this session: hand back a fresh-generation
@@ -4368,20 +4398,19 @@ def signout_user_everywhere(target_username: str, auth: dict = Depends(require_r
     guard: a non-primary admin cannot sign out another admin."""
     team   = auth["team"]
     caller = auth["username"]
-    with db(team) as c:
+    with db(team, immediate=True) as c:   # D1: read + write the users array under one lock
         row = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
-    if not row:
-        raise HTTPException(404, "User store not found")
-    users = json.loads(row["value"])
-    caller_user = next((u for u in users if u["username"] == caller), None)
-    is_primary  = bool(caller_user and caller_user.get("builtin", False))
-    target_user = next((u for u in users if u["username"] == target_username), None)
-    if not target_user:
-        raise HTTPException(404, f"User '{target_username}' not found")
-    if target_user.get("role", "viewer") == "admin" and not is_primary and caller != target_username:
-        raise HTTPException(403, "Only the primary admin can sign out another admin everywhere")
-    target_user["tokenGen"] = int(target_user.get("tokenGen") or 0) + 1
-    with db(team) as c:
+        if not row:
+            raise HTTPException(404, "User store not found")
+        users = json.loads(row["value"])
+        caller_user = next((u for u in users if u["username"] == caller), None)
+        is_primary  = bool(caller_user and caller_user.get("builtin", False))
+        target_user = next((u for u in users if u["username"] == target_username), None)
+        if not target_user:
+            raise HTTPException(404, f"User '{target_username}' not found")
+        if target_user.get("role", "viewer") == "admin" and not is_primary and caller != target_username:
+            raise HTTPException(403, "Only the primary admin can sign out another admin everywhere")
+        target_user["tokenGen"] = int(target_user.get("tokenGen") or 0) + 1
         c.execute("UPDATE config SET value=? WHERE key='users'", (json.dumps(users),))
     write_audit(team, "signout-all", caller, project_name=target_username,
                 changes={"target": target_username, "tokenGen": target_user["tokenGen"]})
@@ -4442,7 +4471,7 @@ def reset_password_with_token(body: dict = Body(...)):
     if not valid_team(team):
         raise HTTPException(400, "This link is invalid or has expired.")
 
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         row = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
         users = json.loads(row["value"]) if row else []
         user = next((u for u in users if u["username"] == uname), None)
@@ -4503,7 +4532,7 @@ def send_user_sso_welcome(target_username: str, auth: dict = Depends(require_rol
     co = _company_for_org(team)
     if not co:
         raise HTTPException(400, "Microsoft sign-in is not set up for this Organization")
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         row = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
         users = json.loads(row["value"]) if row else []
         user = next((u for u in users if u["username"] == target_username), None)
@@ -4548,7 +4577,7 @@ def sso_unlink_user(target_username: str, auth: dict = Depends(require_role("adm
     team = auth["team"]
     if target_username == auth["username"]:
         raise HTTPException(400, "You can't switch your own account off Microsoft")
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         row = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
         users = json.loads(row["value"]) if row else []
         user = next((u for u in users if u["username"] == target_username), None)
@@ -4599,16 +4628,16 @@ def force_change_password(body: dict = Body(...), auth: dict = Depends(require_a
     new_password = body.get("password", "")
     if not new_password or len(new_password) < 6:
         raise HTTPException(400, "Password must be at least 6 characters")
-    with db(team) as c:
+    hashed = hash_password(new_password)   # bcrypt before the lock (D1)
+    with db(team, immediate=True) as c:
         row = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
-    users = json.loads(row["value"]) if row else []
-    user = next((u for u in users if u["username"] == username), None)
-    if not user:
-        raise HTTPException(404, "User not found")
-    user["password"] = hash_password(new_password)
-    user["mustChangePassword"] = False
-    _bump_token_gen(user)   # SEC-STAGE1 S2: other sessions end; the token below carries the new generation
-    with db(team) as c:
+        users = json.loads(row["value"]) if row else []
+        user = next((u for u in users if u["username"] == username), None)
+        if not user:
+            raise HTTPException(404, "User not found")
+        user["password"] = hashed
+        user["mustChangePassword"] = False
+        _bump_token_gen(user)   # SEC-STAGE1 S2: other sessions end; the token below carries the new generation
         c.execute("UPDATE config SET value=? WHERE key='users'", (json.dumps(users),))
     write_audit(team, "password:change", username, changes={"forced": True})
     # Issue a fresh token
@@ -5252,8 +5281,9 @@ def _resolve_default_status(c) -> str:
                 f"falling back to first status {statuses[0]!r}.")
     return statuses[0]
 
-def _insert_project(c, data: dict, ts: str = None) -> int:
-    """INSERT an item and populate its indexed columns. Returns the new id."""
+def _insert_project(c, data: dict, ts: str = None, pid: int = None) -> int:
+    """INSERT an item and populate its indexed columns. Returns the new id. `pid` keeps a given id (the JSON
+    import restores items under their own ids, D5); the caller makes sure it is free."""
     # C1 (5.3.0): stamp createdAt at the SINGLE creation chokepoint so every creation path
     # (manual create, intake portal, CSV/HubSpot import, recurrence spawn, Jira-sourced
     # children) records it uniformly - this is the fix for createdAt being 3/197 (only the
@@ -5270,8 +5300,10 @@ def _insert_project(c, data: dict, ts: str = None) -> int:
     # any future programmatic path (intake, AssetHub) at one place instead of per endpoint.
     if not (data.get("status") or "").strip():
         data["status"] = _resolve_default_status(c)
-    cur = c.execute("INSERT INTO projects(data) VALUES(?)", (json.dumps(data),))
-    pid = cur.lastrowid
+    if pid is not None:
+        c.execute("INSERT INTO projects(id, data) VALUES(?, ?)", (int(pid), json.dumps(data)))
+    else:
+        pid = c.execute("INSERT INTO projects(data) VALUES(?)", (json.dumps(data),)).lastrowid
     _reindex_project(c, pid, data, ts)
     return pid
 
@@ -5618,7 +5650,7 @@ def _assign_item_key(c, data: dict):
 def _backfill_item_keys(team: str) -> int:
     """Assign a key to EVERY keyless item - its product's prefix when set, else
     DEFAULT_KEY_PREFIX. Idempotent; run on boot and after a products config save."""
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         row = c.execute("SELECT value FROM config WHERE key='products'").fetchone()
         prefixes = {p["name"]: (p.get("keyPrefix") or "").strip()
                     for p in (json.loads(row["value"]) if row else [])
@@ -5671,7 +5703,7 @@ _backfill_all_teams_keys()
 # Idempotent + self-limiting: full rebuild once, then a single config read on later boots. New/edited
 # items index live via _reindex_project (_sync_item_departments), independent of this backfill.
 def _backfill_item_departments(team: str) -> int:
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         if c.execute("SELECT 1 FROM config WHERE key='__deptIndexBuilt2'").fetchone():
             return -1   # already built
         c.execute("DELETE FROM item_departments")
@@ -6319,6 +6351,40 @@ def create_project(body: dict, auth: dict = Depends(require_role("admin", "edito
         _rollup_sync_safe(team, username)   # ROLLUP-SYNC-1: a new child can move its parent's roll-up
     return body
 
+def _item_save_rules(c, pid: int, old: dict, merged: dict, cfg: dict, username: str, now_ts: str,
+                     owner_explicit: bool = False) -> dict:
+    """The rules every person's item save applies once the change is merged onto the stored blob. One copy,
+    shared by update_project and the List bulk edit (D3: bulk used to skip all of them). `cfg` holds the
+    status-flag maps by config key. Returns audit changes it made itself ({"dev": ...} when the Team moved)."""
+    changes = {}
+    blocked_status = next((k for k, v in (cfg.get("statusIsBlocked") or {}).items() if v), "")
+    # Leaving the Blocked status clears the stashed pre-block status and the coded Blocked reason + note
+    # (BLOCK-REASON-1); the open Blocked flag is auto-cleared post-commit by the caller.
+    if blocked_status and merged.get("status", "") != blocked_status:
+        merged.pop("preBlockStatus", None)
+        merged.pop("blockedReason", None)
+        merged.pop("blockedNote", None)
+    # Normalize a display-name assignee to its username BEFORE bucketing, so the pod lookup
+    # (keyed by username) resolves and the "two Jake Smiths" drift cannot land via a PUT.
+    if "assignee" in merged:
+        merged["assignee"] = _resolve_assignee(c, merged.get("assignee"))
+    # Owner bucketing: fill a blank owner from the assignee's pod, and follow an
+    # assignee change to the new pod (an explicit owner in this same save wins).
+    if _bucket_item_owner(c, merged, old, owner_explicit):
+        changes["dev"] = {"from": old.get("dev"), "to": merged.get("dev")}
+    # C1: completedAt (first terminal) + firstResponseAt (first assignment)
+    _stamp_measurement_ts(old, merged, cfg.get("statusIsTerminal") or {}, now_ts)
+    # SLA-3 Stage 2: maintain the SLA clock basis + pausedSince across this status transition.
+    # Runs AFTER the SERVER_OWNED restore (so basis/pausedSince start from the stored blob, not
+    # the client body) and AFTER _stamp_measurement_ts (so a close-from-waiting sees completedAt
+    # already set). Every change is written to item history as an attributed audit entry - the
+    # only record of these mutable measurement fields.
+    _clock_changes = _maintain_sla_clock(old, merged, cfg.get("statusIsWaiting") or {},
+                                         cfg.get("statusIsParked") or {}, now_ts)
+    if _clock_changes:
+        _log_clock_history(c, pid, merged, _clock_changes, username, now_ts)
+    return changes
+
 @app.put("/api/projects/{pid}")
 def update_project(pid: int, body: dict, background: BackgroundTasks = None,
                    auth: dict = Depends(require_role("admin", "editor", "contributor"))):
@@ -6341,7 +6407,7 @@ def update_project(pid: int, body: dict, background: BackgroundTasks = None,
 
     # One connection: read the item, read the status-flag config we need, validate,
     # then write. (Previously statusIsReleased was read in a second connection.)
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         row = c.execute("SELECT data, updated_ts FROM projects WHERE id=?", (pid,)).fetchone()
         if not row: raise HTTPException(404, "Not found")
         old = json.loads(row["data"])
@@ -6522,41 +6588,13 @@ def update_project(pid: int, body: dict, background: BackgroundTasks = None,
             # which rolls back this transaction with no write.
             merged["departments"] = _validate_departments(team, body.get("departments"),
                                                           allowed_existing=old.get("departments") or [], c=c)
-        # Blocked binding: leaving the Blocked status clears the stashed pre-block
-        # status; the open Blocked flag is auto-cleared post-commit below.
-        # BLOCK-REASON-1 (Addendum A1): clear the coded Blocked reason + note HERE too, alongside
-        # preBlockStatus, whenever an item leaves the Blocked status through update_project. This is
-        # the single-item PUT route, which is BOTH the un-block picker (status -> preBlockStatus) AND
-        # the ordinary status control, so a stale "waiting on vendor" qualifier can't survive an
-        # un-block by either. It runs on `merged` AFTER the SERVER_OWNED restore, so it is the sole
-        # guard and does not depend on the client sending anything. COVERAGE BOUNDARY (deliberate, and
-        # IDENTICAL to preBlockStatus): the bulk endpoint (/api/items/bulk) and planning commit write
-        # status directly via _save_project - they bypass update_project, so neither clears this (nor
-        # preBlockStatus, nor auto-clears the flag). blockedReason is therefore exactly as covered as
-        # its precedent; extending the clear to those paths is out of scope for this stage.
-        if blocked_status and merged.get("status", "") != blocked_status:
-            merged.pop("preBlockStatus", None)
-            merged.pop("blockedReason", None)
-            merged.pop("blockedNote", None)
-        # Normalize a display-name assignee to its username BEFORE bucketing, so the pod lookup
-        # (keyed by username) resolves and the "two Jake Smiths" drift cannot land via a PUT.
-        if "assignee" in merged:
-            merged["assignee"] = _resolve_assignee(c, merged.get("assignee"))
-        # Owner bucketing: fill a blank owner from the assignee's pod, and follow an
-        # assignee change to the new pod (an explicit owner in this same save wins).
-        _client_owner_explicit = "dev" in body and bool((body.get("dev") or "").strip())
-        if _bucket_item_owner(c, merged, old, _client_owner_explicit):
-            changes["dev"] = {"from": old.get("dev"), "to": merged.get("dev")}
+        # Blocked binding (BLOCK-REASON-1), assignee normalizing, Team bucketing, completedAt /
+        # firstResponseAt and the SLA clock: one shared copy, also used by the List bulk edit (D3). They run on
+        # `merged` AFTER the SERVER_OWNED restore, so they never depend on what the client sent. The open
+        # Blocked flag is auto-cleared post-commit below. (Planning commit still writes status directly.)
         now_ts = datetime.now(timezone.utc).isoformat()
-        _stamp_measurement_ts(old, merged, terminal_map, now_ts)   # C1: completedAt (first terminal) + firstResponseAt (first assignment)
-        # SLA-3 Stage 2: maintain the SLA clock basis + pausedSince across this status transition.
-        # Runs AFTER the SERVER_OWNED restore (so basis/pausedSince start from the stored blob, not
-        # the client body) and AFTER _stamp_measurement_ts (so a close-from-waiting sees completedAt
-        # already set). Every change is written to item history as an attributed audit entry - the
-        # only record of these mutable measurement fields.
-        _clock_changes = _maintain_sla_clock(old, merged, waiting_map, parked_map, now_ts)
-        if _clock_changes:
-            _log_clock_history(c, pid, merged, _clock_changes, username, now_ts)
+        _client_owner_explicit = "dev" in body and bool((body.get("dev") or "").strip())
+        changes.update(_item_save_rules(c, pid, old, merged, cfg, username, now_ts, _client_owner_explicit))
         # POINTS-ESTIMATE-1: points set or changed -> the estimate follows the Org's table, unless this same
         # save also changed the estimate (the person's value wins, and it stops being table-owned).
         if "dueWeeks" in body and str(body.get("dueWeeks")) != str(old.get("dueWeeks")):
@@ -6614,7 +6652,7 @@ def update_project(pid: int, body: dict, background: BackgroundTasks = None,
             for ticket in tickets[:10]:
                 all_ff.update(_fetch_jira_feature_flags(ticket))
             if all_ff:
-                with db(team) as c:
+                with db(team, immediate=True) as c:
                     cur = c.execute("SELECT data FROM projects WHERE id=?", (pid,)).fetchone()
                     if cur:
                         current = json.loads(cur["data"])
@@ -6659,7 +6697,7 @@ def delete_project(pid: int, username: str = "",
                    auth: dict = Depends(require_role("admin"))):
     team = auth["team"]
     username = _audit_actor(username, auth)
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         row = c.execute("SELECT data FROM projects WHERE id=?", (pid,)).fetchone()
         name = json.loads(row["data"]).get("name","") if row else ""
         # Item 10: Cascade delete orphaned comments and activities
@@ -7047,10 +7085,17 @@ def bulk_update_items(body: dict = Body(...),
 
     updated = 0
     stamps = {}    # RELEASE-FROM-SHIPPED-1: {id: new updated_ts} so a caller can refresh its copies (no false 409 later)
-    skipped = []   # POLISH-2: reserved-status items whose status change was refused
+    skipped = []   # POLISH-2: items whose change was refused (itemKey); the reason for each is in skippedWhy
+    skipped_why = []
     _changing_status = "status" in patch
     _assigned = {}   # ASSIGN-NOTIFY-1: {new_assignee: [(pid, name, key)]} for items whose assignee changed
-    with db(team) as c:
+    _status_moves = []   # D3: (pid, old, new) for the post-commit hooks a single status save runs
+    actor = auth["username"]
+    with db(team, immediate=True) as c:
+        cfg = {r["key"]: json.loads(r["value"]) for r in c.execute(
+            "SELECT key, value FROM config WHERE key IN ('statusIsActive','statusIsReleased','statusIsBlocked',"
+            "'statusIsTerminal','statusIsOffFlow','statusIsWaiting','statusIsParked')").fetchall()}
+        now_ts = datetime.now(timezone.utc).isoformat()
         for raw in ids:
             try:
                 pid = int(raw)
@@ -7060,30 +7105,74 @@ def bulk_update_items(body: dict = Body(...),
             if not row:
                 continue
             data = json.loads(row["data"])
+            _key = data.get("itemKey") or f"#{pid}"
             # POLISH-2: a status change (via bulk) cannot move an item out of a reserved terminal
             # status - skip it and name it so the caller can tell the user. A non-status bulk patch on
             # such an item is unaffected (only the status field is locked).
             if _changing_status and patch.get("status") != data.get("status") \
                     and data.get("status") in RESERVED_TERMINAL_STATUSES:
-                skipped.append(data.get("itemKey") or f"#{pid}")
+                skipped.append(_key); skipped_why.append({"key": _key, "why": "its status is locked"})
                 continue
+            # D3: the editor status rules hold in bulk too (no bulk-releasing as an editor). A refused item is
+            # skipped and named; the rest of the batch still applies.
+            if _changing_status and auth.get("role") == "editor":
+                try:
+                    _enforce_editor_status(data, patch.get("status") or "", cfg.get("statusIsActive") or {},
+                                           cfg.get("statusIsTerminal") or {}, cfg.get("statusIsReleased") or {},
+                                           (cfg.get("statusIsBlocked") or {}, cfg.get("statusIsOffFlow") or {},
+                                            cfg.get("statusIsWaiting") or {}, cfg.get("statusIsParked") or {}))
+                except HTTPException as e:
+                    skipped.append(_key); skipped_why.append({"key": _key, "why": str(e.detail)})
+                    continue
+            old = dict(data)
             _old_assignee = data.get("assignee") or ""
             data.update(patch)
+            # D3: the same rules a single save applies (Blocked binding, assignee by username, Team follows
+            # the assignee, completedAt / firstResponseAt, SLA clock + its history rows).
+            _item_save_rules(c, pid, old, data, cfg, actor, now_ts,
+                             "dev" in patch and bool((patch.get("dev") or "").strip()))
             _save_project(c, pid, data)
             updated += 1
             _ts = c.execute("SELECT updated_ts FROM projects WHERE id=?", (pid,)).fetchone()
             stamps[str(pid)] = _ts["updated_ts"] if _ts else None
             _na = (data.get("assignee") or "") if "assignee" in patch else ""
             if _na and _na != _old_assignee:
-                _assigned.setdefault(_na, []).append((pid, data.get("name", ""), data.get("itemKey") or f"#{pid}"))
-    write_audit(team, "bulk_update", auth["username"],
+                _assigned.setdefault(_na, []).append((pid, data.get("name", ""), _key))
+            if (old.get("status") or "") != (data.get("status") or ""):
+                _status_moves.append((pid, old, data))
+    write_audit(team, "bulk_update", actor,
                 changes={"count": updated, "fields": list(patch.keys()), "skipped": len(skipped)})
+    # D3: post-commit, best-effort, like update_project: watchers hear about the status change, a portal or
+    # emailed-in reporter gets the "complete" / "deferred" email, a Blocked flag closes when the item leaves
+    # Blocked, and parents' roll-ups follow.
+    _blocked = next((k for k, v in (cfg.get("statusIsBlocked") or {}).items() if v), "")
+    for pid, old, new in _status_moves:
+        try:
+            _notify(team, _get_watchers(team, pid), "watch_status", pid, new.get("name", ""),
+                    f"{actor} changed status to {new.get('status', '')}", actor)
+        except Exception as e:
+            log.warning(f"[Notify] bulk status hook failed for item {pid}: {e}")
+        try:
+            _notify_reporter_status(team, old, {**new, "id": pid}, pid)
+        except Exception as e:
+            log.warning(f"[Intake] bulk reporter status email failed for item {pid}: {e}")
+        if _blocked and old.get("status") == _blocked:
+            try:
+                _ts2 = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+                with db(team) as c:
+                    c.execute("UPDATE activities SET status='Auto-Cleared', resolved_by=?, resolved_ts=?, "
+                              "action_taken=? WHERE item_id=? AND activity_type='Blocked' AND status IN ('Open','Read')",
+                              (actor, _ts2, "Auto-cleared: item moved out of the Blocked status", pid))
+            except Exception as e:
+                log.warning(f"[Blocked] bulk flag-clear failed for item {pid}: {e}")
+    if _status_moves or "dev" in patch or "assignee" in patch:
+        _rollup_sync_safe(team, actor)
     # ASSIGN-NOTIFY-1: bulk assignment used to notify nobody. Post-commit + best-effort, like every notify hook.
     try:
         _notify_bulk_assigned(team, _assigned, auth["username"])
     except Exception as e:
         log.warning(f"[Notify] bulk assign hook failed for team {team}: {e}")
-    return {"updated": updated, "patch": patch, "skipped": skipped, "updatedTs": stamps}
+    return {"updated": updated, "patch": patch, "skipped": skipped, "skippedWhy": skipped_why, "updatedTs": stamps}
 
 _BULK_ASSIGN_INDIVIDUAL_MAX = 3   # up to this many items -> one notification each; more -> one summary
 
@@ -7129,7 +7218,7 @@ VALID_KEYS = {"developers","statuses","delayReasons","products","users","types",
               # unselected type (Option B). Admin-editable beside the project mapping; "" = inert.
               "jiraSprintBoardId"}
 
-def _guard_users_write(team: str, body, caller: str):
+def _guard_users_write(team: str, body, caller: str, c=None):
     """H3 + SEC-STAGE1 S3: the server-side rules for ANY write of the whole `users` array (the generic
     config PUT and the JSON import). Mutates `body` in place (server-owned fields restored, passwords
     hashed, primary-admin / other-admin protections applied) and raises HTTPException on a refused
@@ -7139,8 +7228,11 @@ def _guard_users_write(team: str, body, caller: str):
     pw_changed = []
     renamed = {}
     body_names = {u.get("username", "") for u in body if isinstance(u, dict)}
-    with db(team) as c:
+    if c is not None:   # D1: the caller holds the write lock and writes the result on this connection
         row = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
+    else:
+        with db(team) as c2:
+            row = c2.execute("SELECT value FROM config WHERE key='users'").fetchone()
     existing = {u["username"]: u for u in json.loads(row["value"])} if row else {}
     # H3: the generic config route must NOT be a way around the primary-admin
     # protection enforced in admin_change_user_password. Without these guards a
@@ -7261,7 +7353,12 @@ def set_config(key: str, response: Response, body = Body(...), username: str = "
     if key not in VALID_KEYS:
         raise HTTPException(400, f"Unknown key: {key}")
     if key == "users":
-        pw_changed, renamed = _guard_users_write(team, body, auth["username"])
+        # D1: check against, and write over, the SAME stored list under one lock - a Microsoft sign-in, a
+        # sign-out-everywhere or a password change landing between a separate read and write was undone.
+        with db(team, immediate=True) as c:
+            pw_changed, renamed = _guard_users_write(team, body, auth["username"], c)
+            c.execute("INSERT INTO config(key,value) VALUES(?,?) "
+                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, json.dumps(body)))
         for _old, _new in renamed.items():
             write_audit(team, "user:rename", username, changes={"from": _old, "to": _new})
         me_name = renamed.get(auth["username"], auth["username"])
@@ -7282,10 +7379,11 @@ def set_config(key: str, response: Response, body = Body(...), username: str = "
         for _always in ("my-home", "admin"):
             if _always not in body:
                 body = body + [_always]
-    with db(team) as c:
-        c.execute("INSERT INTO config(key,value) VALUES(?,?) "
-                  "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                  (key, json.dumps(body)))
+    if key != "users":   # users was written above, under the lock its checks ran in
+        with db(team) as c:
+            c.execute("INSERT INTO config(key,value) VALUES(?,?) "
+                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                      (key, json.dumps(body)))
     write_audit(team, f"config:{key}", username, changes={"updated": key})
     # Defining/changing a product's keyPrefix backfills keys for its existing items.
     if key == "products":
@@ -7552,7 +7650,7 @@ def _baseline_auto(team: str) -> None:
     """Take this quarter's automatic baseline if it has not been taken yet (the unique index on quarter makes a
     race between workers harmless: the second insert is ignored)."""
     key, name = _quarter_key(datetime.now(_MT_ZONE).date())
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         if c.execute("SELECT 1 FROM baselines WHERE quarter=?", (key,)).fetchone():
             return
         items = _baseline_snapshot(c)
@@ -7614,7 +7712,7 @@ def take_baseline(body: dict = Body(default={}), auth: dict = Depends(require_ro
 @app.delete("/api/baselines/{bid}")
 def delete_baseline(bid: int, auth: dict = Depends(require_role("admin"))):
     team = auth["team"]
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         r = c.execute("SELECT * FROM baselines WHERE id=?", (bid,)).fetchone()
         if not r:
             raise HTTPException(404, "Baseline not found")
@@ -7875,7 +7973,7 @@ def create_assignment(body: dict = Body(...), auth: dict = Depends(require_role(
     types_by_id = {t.get("id"): t for t in _read_assignment_types(team)}
     a = _assignment_from_body(body, types_by_id)
     ts = datetime.now(timezone.utc).isoformat()
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         _bucket_assignment_owner(c, a)   # fill a blank owner from the assignee's pod
         # Stage 1d idempotency guard: a repeated identical POST (same user + type + date span)
         # returns the EXISTING row with deduped:true instead of inserting a duplicate - this is
@@ -7913,7 +8011,7 @@ def update_assignment(aid: int, body: dict = Body(...), auth: dict = Depends(req
     types_by_id = {t.get("id"): t for t in _read_assignment_types(team)}
     a = _assignment_from_body(body, types_by_id)
     ts = datetime.now(timezone.utc).isoformat()
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         row = c.execute("SELECT username, owner FROM assignments WHERE id=?", (aid,)).fetchone()
         if not row:
             raise HTTPException(404, "Assignment not found")
@@ -8143,7 +8241,7 @@ def add_attachment(pid: int, body: dict = Body(...),
         "by": username,
         "at": datetime.now(timezone.utc).isoformat(),
     }
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         p = _get_item_blob(c, pid)
         require_item_scope(c, auth, p)   # Contributor scope (admin/editor bypass)
         atts = p.get("attachments") or []
@@ -8220,7 +8318,7 @@ def delete_attachment(pid: int, att_id: str,
                       auth: dict = Depends(require_role("admin", "editor", "contributor"))):
     """Remove the object from S3 (server-side) and the metadata from the blob."""
     team = auth["team"]; username = auth["username"]
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         p = _get_item_blob(c, pid)
         require_item_scope(c, auth, p)   # Contributor scope (admin/editor bypass)
         atts = p.get("attachments") or []
@@ -8287,7 +8385,7 @@ def add_item_link(pid: int, body: dict = Body(...),
     username = _audit_actor(body.get("_username"), auth)
     url, label = _norm_item_link(body)
     now = datetime.now(timezone.utc).isoformat()
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         p = _get_item_blob(c, pid)
         links = p.get("extLinks") or []
         if len(links) >= _EXT_LINK_CAP:
@@ -8307,7 +8405,7 @@ def edit_item_link(pid: int, link_id: str, body: dict = Body(...),
     team = auth["team"]
     username = _audit_actor(body.get("_username"), auth)
     url, label = _norm_item_link(body)
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         p = _get_item_blob(c, pid)
         links = p.get("extLinks") or []
         row = next((l for l in links if isinstance(l, dict) and l.get("id") == link_id), None)
@@ -8332,7 +8430,7 @@ def delete_item_link(pid: int, link_id: str, username: str = "",
     """Remove a link."""
     team = auth["team"]
     username = _audit_actor(username, auth)
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         p = _get_item_blob(c, pid)
         links = p.get("extLinks") or []
         removed = next((l for l in links if isinstance(l, dict) and l.get("id") == link_id), None)
@@ -8393,7 +8491,7 @@ def check_checklist_step(pid: int, sid: str, body: dict = Body({}),
     team = auth["team"]
     username = _audit_actor(body.get("_username"), auth)
     done = bool(body.get("done"))
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         p = _get_item_blob(c, pid)
         require_item_scope(c, auth, p)
         steps = p.get("checklist") if isinstance(p.get("checklist"), list) else []
@@ -8426,7 +8524,7 @@ def put_checklist(pid: int, body: dict = Body(...),
     raw = body.get("steps")
     if not isinstance(raw, list):
         raise HTTPException(422, "steps must be a list")
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         p = _get_item_blob(c, pid)
         old = [x for x in (p.get("checklist") or []) if isinstance(x, dict)]
         by_id = {x.get("id"): x for x in old}
@@ -8483,7 +8581,7 @@ def put_resolved_by(pid: int, body: dict = Body(...), auth: dict = Depends(requi
     by = (body or {}).get("by")
     if by not in ("dev", "support"):
         raise HTTPException(422, 'by must be "dev" or "support"')
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         p = _get_item_blob(c, pid)
         tagged = (_cfg_val(team, "resolvedByTeams", []) or [])
         if p.get("dev") not in tagged:
@@ -8600,7 +8698,7 @@ def set_item_reporter(pid: int, body: dict = Body(...),
     team = auth["team"]
     username = _audit_actor(body.get("_username"), auth)
     r = _resolve_reporter(team, body)
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         p = _get_item_blob(c, pid)
         before = {"reporter": p.get("reporter") or "", "email": p.get("reporterEmail") or ""}
         _apply_reporter(p, r)
@@ -8639,7 +8737,7 @@ def add_item_cc(pid: int, body: dict = Body(...),
     if not _intake_domain_ok(team, email):
         raise HTTPException(422, "That email domain is not allowed for this team.")
     now = datetime.now(timezone.utc).isoformat()
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         p = _get_item_blob(c, pid)
         cc = p.get("ccList") or []
         if any((r.get("email") or "").strip().lower() == email.lower() for r in cc if isinstance(r, dict)):
@@ -8658,7 +8756,7 @@ def remove_item_cc(pid: int, cc_id: str, username: str = "",
     """Remove an address from the notify list."""
     team = auth["team"]
     username = _audit_actor(username, auth)
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         p = _get_item_blob(c, pid)
         cc = p.get("ccList") or []
         removed = next((r for r in cc if isinstance(r, dict) and r.get("id") == cc_id), None)
@@ -8687,7 +8785,7 @@ def cc_unsubscribe(team: str = "", id: int = 0, email: str = "", t: str = ""):
             and hmac.compare_digest(_cc_unsub_token(team_n, id, email_n), t)):
         return HTMLResponse(_cc_unsub_page("This unsubscribe link is invalid or has expired."), status_code=400)
     removed = False
-    with db(team_n) as c:
+    with db(team_n, immediate=True) as c:
         row = c.execute("SELECT data FROM projects WHERE id=?", (id,)).fetchone()
         if row:
             p = json.loads(row["data"])
@@ -8940,7 +9038,7 @@ def transfer_item(pid: int, body: dict = Body(...), auth: dict = Depends(require
                        "contentType": a.get("contentType") or "application/octet-stream",
                        "size": int(a.get("size") or 0), "by": actor,
                        "at": datetime.now(timezone.utc).isoformat(), "srcId": a["id"]}
-                with db(tgt_team) as c:      # persist each copy so a mid-loop failure resumes cleanly
+                with db(tgt_team, immediate=True) as c:      # persist each copy so a mid-loop failure resumes cleanly
                     tb = _get_item_blob(c, new_id)
                     tb.setdefault("attachments", []).append(rec)
                     _save_project(c, new_id, tb)
@@ -8955,7 +9053,7 @@ def transfer_item(pid: int, body: dict = Body(...), auth: dict = Depends(require
         # completedAt is stamped: transferred is not completion. History + audit written here. ──
         tgt_url = f"{APP_BASE_URL}/item/{new_id}?team={tgt_team}"
         ts_h = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        with db(src_team) as c:
+        with db(src_team, immediate=True) as c:
             s2 = _get_item_blob(c, pid)
             prev_status = s2.get("status") or ""
             r2 = _find_transfer_ref(s2, "transferred-to")
@@ -9628,7 +9726,7 @@ def mark_notifications_read(body: dict = Body({}), auth: dict = Depends(require_
 @app.delete("/api/notifications/{nid}")
 def delete_notification(nid: int, auth: dict = Depends(require_auth)):
     team = auth["team"]; me = auth["username"]
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         row = c.execute("SELECT * FROM notifications WHERE id=? AND username=?", (nid, me)).fetchone()
         if not row:
             raise HTTPException(404, "Notification not found")   # 404 not 403: never confirm another user's row exists
@@ -9782,7 +9880,7 @@ def unwatch_batch(body: dict = Body(...), auth: dict = Depends(require_auth)):
     if not ids:
         return {"removed": []}
     qm = ",".join("?" * len(ids))
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         rows = c.execute(f"SELECT item_id FROM watchers WHERE username=? AND item_id IN ({qm})",
                          (me, *ids)).fetchall()
         removed = [r["item_id"] for r in rows]
@@ -9970,7 +10068,7 @@ def create_todo(body: dict = Body(...), auth: dict = Depends(require_auth)):
             item_id = int(raw_item)
         except (TypeError, ValueError):
             raise HTTPException(400, "Invalid item_id")
-    with db(auth["team"]) as c:
+    with db(auth["team"], immediate=True) as c:
         if item_id is not None:
             irow = c.execute("SELECT data FROM projects WHERE id=?", (item_id,)).fetchone()
             if not irow:
@@ -9985,7 +10083,7 @@ def create_todo(body: dict = Body(...), auth: dict = Depends(require_auth)):
 
 @app.put("/api/my/todos/{tid}")
 def update_todo(tid: int, body: dict = Body(...), auth: dict = Depends(require_auth)):
-    with db(auth["team"]) as c:
+    with db(auth["team"], immediate=True) as c:
         row = c.execute("SELECT * FROM todos WHERE id=? AND username=?", (tid, auth["username"])).fetchone()
         if not row:
             raise HTTPException(404, "To-do not found")   # 404 not 403: never confirm another user's row exists
@@ -10086,7 +10184,7 @@ def _fire_due_reminders(team, username, today_key):
     is the caller's own (from the token in the endpoint) and is in every WHERE, so this only ever creates
     notifications for the to-do's owner - a reminder title never reaches another user."""
     created = 0
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         rows = c.execute(
             "SELECT id, title, item_id, item_key FROM todos "
             "WHERE username=? AND status!='Done' AND reminded_ts IS NULL "
@@ -10158,8 +10256,21 @@ def bulk_import(body: dict = Body(...), auth: dict = Depends(require_role("admin
     # email checks). It used to be written verbatim, so any admin could export, edit the primary admin's
     # hash or grant themselves `builtin`, and re-import. Runs BEFORE anything is deleted, so a refused
     # users list leaves the Organization untouched.
-    if body.get("users"):
-        _guard_users_write(team, body["users"], auth["username"])
+    # D5 (code review 2026-12): items keep their own ids. The import used to drop every id and renumber, so
+    # parent / requires / recurrence links, comments, activities, watchers, notifications, baselines and the
+    # S3 attachment keys (items/{id}/...) all pointed at the wrong items or at nothing. An id that is missing or
+    # not a positive whole number gets a new number after the kept ones; an id repeated in the file is refused
+    # (422, nothing changed), since two items would claim one history.
+    _projects = body.get("projects", []) or []
+    if not isinstance(_projects, list) or not all(isinstance(p, dict) for p in _projects):
+        raise HTTPException(422, "projects must be a list of items")
+    _seen_ids = set()
+    for p in _projects:
+        _i = p.get("id")
+        if isinstance(_i, int) and not isinstance(_i, bool) and _i > 0:
+            if _i in _seen_ids:
+                raise HTTPException(422, f"Item id {_i} appears more than once in the file - nothing was imported")
+            _seen_ids.add(_i)
     # Resolve display-name assignees against the users being IMPORTED (they are written to config
     # only after this loop), falling back to the team's current users when the import omits them.
     _import_users = body.get("users") if isinstance(body.get("users"), list) else None
@@ -10174,10 +10285,20 @@ def bulk_import(body: dict = Body(...), auth: dict = Depends(require_role("admin
     else:
         _imp_dept_vocab = _configured_departments(team)
     _imp_dept_dropped = 0
-    with db(team) as c:
+    # D5: ONE transaction - users check, delete, every item and every config key commit together or not at all
+    # (config used to be written key by key in separate transactions after the items).
+    with db(team, immediate=True) as c:
+        if body.get("users"):
+            _guard_users_write(team, body["users"], auth["username"], c)
+        for _r in c.execute("SELECT id FROM projects").fetchall():   # drop search/department index rows too
+            if _r["id"] not in _seen_ids:
+                _fts_delete(c, _r["id"])
+                c.execute("DELETE FROM item_departments WHERE item_id=?", (_r["id"],))
         c.execute("DELETE FROM projects")
-        for p in body.get("projects", []):
-            p.pop("id", None)
+        _later = []
+        for p in _projects:
+            _keep = p.pop("id", None)
+            _keep = _keep if (isinstance(_keep, int) and not isinstance(_keep, bool) and _keep > 0) else None
             if "departments" in p:
                 _kept, _dropped = [], []
                 for _d in _normalize_departments(p.get("departments")):
@@ -10193,11 +10314,15 @@ def bulk_import(body: dict = Body(...), auth: dict = Depends(require_role("admin
             # linked items look unlinked after a restore. No strip here, by decision.
             if "assignee" in p:
                 p["assignee"] = _resolve_assignee(c, p.get("assignee"), users=_import_users)   # heal display-name assignees on restore
+            if _keep is not None:
+                _insert_project(c, p, pid=_keep)
+            else:
+                _later.append(p)
+        for p in _later:   # id-less items get new numbers after every kept id
             _insert_project(c, p)
-    for key in VALID_KEYS:
-        if key in body and body[key]:
-            val = body[key]   # `users` was already checked + hashed by _guard_users_write above
-            with db(team) as c:
+        for key in VALID_KEYS:
+            if key in body and body[key]:
+                val = body[key]   # `users` was already checked + hashed by _guard_users_write above
                 c.execute("INSERT INTO config(key,value) VALUES(?,?) "
                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                           (key, json.dumps(val)))
@@ -10816,7 +10941,7 @@ def update_activity(aid: int, body: dict = Body(...),
     }
     TERMINAL_STATUSES = {"Resolved", "Approved", "Rejected", "Dismissed", "Auto-Cleared"}
 
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         row = c.execute("SELECT * FROM activities WHERE id=?", (aid,)).fetchone()
         if not row: raise HTTPException(404, "Activity not found")
 
@@ -11552,7 +11677,7 @@ def _dispatch_service_events(team: str, pid: int, role_for_client: str = _ASSETH
     # not clobbered (mirrors the post-commit FF-pull write). assetServiceSync is server-owned, so a
     # later client PUT can neither forge nor wipe it.
     try:
-        with db(team) as c:
+        with db(team, immediate=True) as c:
             row = c.execute("SELECT data FROM projects WHERE id=?", (pid,)).fetchone()
             if not row:
                 return
@@ -11599,7 +11724,7 @@ def _drive_request_send(team: str, role, pid: int, op_ref: str, reqbody: dict, u
         data = {}; corr = e.correlation_id; err = e.code; ok = False
         log.warning(f"[AssetHub] request {action} failed item={pid} op={op_ref} code={e.code} corr={corr}")
     now = datetime.now(timezone.utc).isoformat()
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         row = c.execute("SELECT data FROM projects WHERE id=?", (pid,)).fetchone()
         if not row:
             raise HTTPException(404, "Item not found")
@@ -12057,6 +12182,28 @@ def list_jira_project_issuetypes(keys: str = "", auth: dict = Depends(require_ro
             log.warning(f"[Jira] issue types for {k} failed: {e}")
     return out
 
+# ── D6 (code review 2026-12): "Create Jira issue" is safe to retry ───────────────────────────────────
+# A create that timed out (Flow -> Jira, or the browser -> Flow) may still have made the issue; the person
+# clicks again and used to get a SECOND issue that JIRA-AUTOLINK-1 could not match (same summary, no link).
+# Every issue Flow creates now carries the hidden issue property flow.item = {team, item}. Before creating,
+# Flow looks for one made for this item in the last _JIRA_CREATE_RECHECK_MIN minutes and, if there is one,
+# links and returns it instead of creating another. A failed lookup never blocks the create.
+_JIRA_CREATE_PROP = "flow.item"
+_JIRA_CREATE_RECHECK_MIN = 30
+
+def _jira_find_flow_created(project_key: str, team: str, item_id) -> str:
+    """The key of an issue Flow's create already made for this item (recent, same project), else ""."""
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,19}", project_key or ""):
+        return ""
+    jql = f'project = "{project_key}" AND created >= -{_JIRA_CREATE_RECHECK_MIN}m ORDER BY created DESC'
+    res = _jira_req("GET", f"/rest/api/3/search/jql?jql={_urlq(jql)}&fields=summary"
+                           f"&properties={_JIRA_CREATE_PROP}&maxResults=100")
+    for iss in (res.get("issues") or []):
+        v = (iss.get("properties") or {}).get(_JIRA_CREATE_PROP) or {}
+        if isinstance(v, dict) and v.get("team") == team and str(v.get("item")) == str(item_id):
+            return iss.get("key") or ""
+    return ""
+
 @app.post("/api/jira/create-issue")
 def create_jira_issue(body: dict = Body(...),
                       auth: dict = Depends(require_role("admin", "editor"))):
@@ -12089,6 +12236,19 @@ def create_jira_issue(body: dict = Body(...),
             item = json.loads(row["data"]) if row else {}
         except Exception:
             item = {}
+    # D6: an issue a timed-out earlier attempt already made for this item is linked and returned, not duplicated.
+    if item_id and item:
+        try:
+            prior = _jira_find_flow_created(project_key, team, item_id)
+        except Exception as e:
+            log.warning(f"[Jira] retry check for item {item_id} failed, creating: {e}")
+            prior = ""
+        if prior:
+            _jira_link_new_key(team, item_id, prior)
+            write_audit(team, "jira:create", username, item_id, item_name,
+                        changes={"jiraKey": prior, "action": "reused (an earlier attempt had created it)"})
+            return {"key": prior, "url": f"{JIRA_BASE}/browse/{prior}", "issueType": issue_type,
+                    "jiraParent": "", "placed": "", "loose": "", "reused": True}
     req_email = (item.get("reporterEmail") or "").strip()
     req_user = (item.get("reporter") or "").strip()
     is_flow_user = bool(req_user) and any(u.get("username") == req_user for u in (_cfg_val(team, "users", []) or []))
@@ -12171,6 +12331,8 @@ def create_jira_issue(body: dict = Body(...),
     }
     if jira_parent:
         payload["fields"]["parent"] = {"key": jira_parent}
+    if item_id:   # D6: marks the issue as made for this item, so a retry finds it instead of making another
+        payload["properties"] = [{"key": _JIRA_CREATE_PROP, "value": {"team": team, "item": str(item_id)}}]
     # Reporter: the requester's Jira account if they have one, else the launcher's, else none (Jira then
     # records the integration account, as before). Looked up by email.
     reporter_id = (_jira_account_id(req_email) if req_email else "") or _jira_account_id(_user_email(team, launcher))
@@ -12208,18 +12370,7 @@ def create_jira_issue(body: dict = Body(...),
     # client's own PUT still runs and carries the same jiraTickets list. Best-effort: a failure here is
     # logged and the client PUT remains the fallback (never fail the call after the Jira issue exists).
     if item_id:
-        try:
-            with db(team) as c:
-                c.execute("BEGIN IMMEDIATE")
-                row = c.execute("SELECT data, updated_ts FROM projects WHERE id=?", (item_id,)).fetchone()
-                if row:
-                    p = json.loads(row["data"])
-                    tix = list(p.get("jiraTickets") or [])
-                    if new_key not in tix:
-                        p["jiraTickets"] = tix + [new_key]
-                        _save_project(c, item_id, p, row["updated_ts"])
-        except Exception as e:
-            log.warning(f"[Jira] server-side link of {new_key} to item {item_id} failed (client PUT is the fallback): {e}")
+        _jira_link_new_key(team, item_id, new_key)
 
     # Add remote link back to roadmap item
     if item_id:
@@ -12239,6 +12390,21 @@ def create_jira_issue(body: dict = Body(...),
     return {"key": new_key, "url": f"{JIRA_BASE}/browse/{new_key}",
             "issueType": (hit or {}).get("name") or issue_type,
             "jiraParent": jira_parent, "placed": placed_note, "loose": "" if jira_parent else loose_why}
+
+def _jira_link_new_key(team: str, item_id, new_key: str):
+    """JIRA-DEDUPE-1: add a key Flow just created (or found, D6) to the item's jiraTickets, keeping updated_ts so
+    the client's next guarded edit does not 409. Best-effort: logged, the client's PUT is the fallback."""
+    try:
+        with db(team, immediate=True) as c:
+            row = c.execute("SELECT data, updated_ts FROM projects WHERE id=?", (item_id,)).fetchone()
+            if row:
+                p = json.loads(row["data"])
+                tix = list(p.get("jiraTickets") or [])
+                if new_key not in tix:
+                    p["jiraTickets"] = tix + [new_key]
+                    _save_project(c, item_id, p, row["updated_ts"])
+    except Exception as e:
+        log.warning(f"[Jira] server-side link of {new_key} to item {item_id} failed (client PUT is the fallback): {e}")
 
 # ── Link existing Jira issue to roadmap item ──────────────────────────────────
 # ── JIRA-AUTOLINK-1 (part 2): linking a key the pull already copied merges the copy away ─────────────────
@@ -12401,7 +12567,7 @@ def sync_attachments_to_jira(pid: int, body: dict = Body({}),
                       else f"Jira error {code}")
             log.warning("[JiraAttach] Jira upload failed %s -> %s: %s %s", key, ticket, code, getattr(e, "detail", ""))
             failed.append({"name": name, "reason": reason}); continue
-        with db(team) as c:                                           # re-read + targeted merge under lock (FF-pull race pattern)
+        with db(team, immediate=True) as c:                                           # re-read + targeted merge under lock (FF-pull race pattern)
             cur = _get_item_blob(c, pid)
             for rec in (cur.get("attachments") or []):
                 if rec.get("id") == aid:
@@ -12701,7 +12867,7 @@ def jira_pull_sync(pid: int, body: dict = Body({}), x_team: Optional[str] = Head
     # the one the decision was based on (else the user changed it - don't override).
     points_changed = False
     assignee_filled = ""
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         cur_row = c.execute("SELECT data, updated_ts FROM projects WHERE id=?", (pid,)).fetchone()
         if cur_row:
             current = json.loads(cur_row["data"])
@@ -12867,8 +13033,11 @@ def _do_sync_children(pid: int, p: dict, team: str, username: str) -> dict:
                                     # Re-parent: move to this recurring item
                                     existing["parent"] = pid
                                     existing["recurrence_parent"] = pid
-                                    with db(team) as c2:
-                                        _save_project(c2, rr["id"], existing)
+                                    with db(team, immediate=True) as c2:   # D1: re-read, move only the parent
+                                        _cur = _get_item_blob(c2, rr["id"])
+                                        _cur["parent"] = pid
+                                        _cur["recurrence_parent"] = pid
+                                        _save_project(c2, rr["id"], _cur)
                                     write_audit(team, "update", username, rr["id"],
                                                 existing.get("name", ""),
                                                 changes={"parent": {"from": existing_parent, "to": pid},
@@ -13016,7 +13185,7 @@ def add_comment(body: dict = Body(...), auth: dict = Depends(require_role("admin
     # target is itself a reply, attach to its parent; ignore a parent on another item or
     # a missing one (→ top-level). Guarantees at most one level regardless of client.
     parent_id = body.get("parent_id")
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         # Contributor scope: may only comment on an in-scope item (admin/editor bypass).
         if auth.get("role") == "contributor":
             require_item_scope(c, auth, _get_item_blob(c, item_id))
@@ -13067,7 +13236,7 @@ def add_comment(body: dict = Body(...), auth: dict = Depends(require_role("admin
 @app.delete("/api/comments/{cid}")
 def delete_comment(cid: int, auth: dict = Depends(require_role("admin", "editor", "contributor"))):
     team = auth["team"]
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         row = c.execute("SELECT id, item_id, author FROM comments WHERE id=?", (cid,)).fetchone()
         if not row:
             raise HTTPException(404, "Comment not found")
@@ -13115,7 +13284,7 @@ def edit_comment(cid: int, body: dict = Body(...),
     # Empty is NOT a delete (deletion is out of scope) - reject a blank save.
     if not _comment_has_content(new_body):
         raise HTTPException(422, "Comment cannot be empty")
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         row = c.execute("SELECT id, item_id, author FROM comments WHERE id=?", (cid,)).fetchone()
         if not row:
             raise HTTPException(404, "Comment not found")
@@ -13279,7 +13448,7 @@ def set_jira_pull_floor(body: dict = Body({}), auth: dict = Depends(require_role
     (never rewound, never advanced - decisions 1-3). Body may carry {value: <ISO>}; default is now (UTC).
     Returns the effective floor and whether this call changed it. Inert - no pull runs in Stage 1."""
     team = auth["team"]
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         row = c.execute("SELECT value FROM config WHERE key='jiraPullFloor'").fetchone()
         current = json.loads(row["value"]) if row else ""
         if current:
@@ -13337,7 +13506,10 @@ def seed_jira_assignee_map(body: dict = Body({}), auth: dict = Depends(require_r
     existing = json.loads(arow["value"]) if arow else {}
     jira_users = _jira_assignable_users(team)
     merged, matched, unmatched, skipped = _seed_assignee_map(jira_users, flow_usernames, existing, flow_users)
-    with db(team) as c:
+    with db(team, immediate=True) as c:
+        # D1: the Jira call above takes seconds; an entry an admin saved meanwhile wins (seeding never clobbers).
+        _ar = c.execute("SELECT value FROM config WHERE key='jiraAssigneeMap'").fetchone()
+        merged = {**merged, **(json.loads(_ar["value"]) if _ar else {})}
         c.execute("INSERT INTO config(key,value) VALUES('jiraAssigneeMap',?) "
                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(merged),))
     write_audit(team, "jira:seed-assignee-map", auth["username"],
@@ -14105,7 +14277,7 @@ def _jira_refresh_pulled(team, actor):
     base["fetched"] = len(issue_by_key)
     n_status = n_pod = n_assignee = n_err = n_release = n_dates = 0
     details, audits = [], []
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         for pid in pulled:
             try:
                 jkey = key_for.get(pid)
@@ -14277,7 +14449,7 @@ def _jira_backfill_release_dates(team, actor, dry=False):
     if dry:
         return base
     audits = []
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         for pid, jkey, is_pulled, uts, rd in plan:
             try:
                 cur = c.execute("SELECT data, updated_ts FROM projects WHERE id=?", (pid,)).fetchone()
@@ -14702,13 +14874,20 @@ def _mirror_sprints(team, actor):
             if old.get("state") != "Completed":
                 completed_absent += 1
 
-    final = flow_owned + list(new_mirror.values()) + carried
-    active_ct = sum(1 for s in final if s.get("state") == "Active")
-    if active_ct > 1:   # invariant backstop - should never trip given the tiebreak + collision handling
-        log.error(f"[SprintMirror] {active_ct} Active after mirror for team {team!r}; aborting to protect the one-Active rule")
-        return {"ready": True, "aborted": True, "reason": f"would leave {active_ct} Active sprints", "mirrored": 0}
-
-    with db(team) as c:
+    with db(team, immediate=True) as c:
+        # D1: the Agile fetch above takes seconds; keep the Flow-made sprints as they are NOW (a sprint someone
+        # added or changed meanwhile would otherwise be dropped or reverted).
+        _sr = c.execute("SELECT value FROM config WHERE key='sprints'").fetchone()
+        try:
+            _now = json.loads(_sr["value"]) if _sr else []
+        except Exception:
+            _now = stored
+        flow_owned = [s for s in _now if isinstance(s, dict) and not s.get("jiraSource")]
+        final = flow_owned + list(new_mirror.values()) + carried
+        active_ct = sum(1 for s in final if s.get("state") == "Active")
+        if active_ct > 1:   # invariant backstop - should never trip given the tiebreak + collision handling
+            log.error(f"[SprintMirror] {active_ct} Active after mirror for team {team!r}; aborting to protect the one-Active rule")
+            return {"ready": True, "aborted": True, "reason": f"would leave {active_ct} Active sprints", "mirrored": 0}
         c.execute("INSERT INTO config(key,value) VALUES('sprints',?) "
                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(final),))
     try:
@@ -14788,7 +14967,7 @@ def _sync_sprint_membership(team, actor):
         log.warning(f"[SprintMembership] batch fetch failed, aborting zero-writes: {e}")
         return {**base, "aborted": True, "reason": f"Jira search failed: {e}"}
     audits, n_pull, n_push, n_multi, n_err, details = [], 0, 0, 0, 0, []
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         for pid in targets:
             try:
                 iss = issue_by_key.get(key_for.get(pid))
@@ -15438,7 +15617,7 @@ def commit_planning_session(session_id: str, body: dict = Body(...),
     # C1: a Release commit sets items to the Released (terminal) status, so capture the
     # completion timestamp here too - the same set-once rule as update_project. to_save
     # carries each item's full current blob, so the guard never overwrites an existing value.
-    with db(team) as c:
+    with db(team, immediate=True) as c:
         _cmap = {r["key"]: json.loads(r["value"]) for r in c.execute(
             "SELECT key, value FROM config WHERE key IN "
             "('statusIsTerminal','statusIsWaiting','statusIsParked')"
@@ -15778,7 +15957,7 @@ def _sync_recurrence_child_statuses(parent_id: int, team: str, username: str) ->
                     child_updated.pop("_row_id", None)
                     # T3 (Part B): re-read and merge only the sync-owned fields so a
                     # concurrent edit to the child during the Jira walk isn't clobbered.
-                    with db(team) as c:
+                    with db(team, immediate=True) as c:
                         cur = c.execute("SELECT data FROM projects WHERE id=?", (row_id,)).fetchone()
                         base = json.loads(cur["data"]) if cur else child_updated
                         base["status"] = released_status
@@ -15874,7 +16053,15 @@ def spawn_recurrence(pid: int, body: dict = Body({}), auth: dict = Depends(requi
         if _cl: new_item["checklist"] = _cl
         else: new_item.pop("checklist", None)
 
-    with db(team) as c:
+    with db(team, immediate=True) as c:
+        # D1: re-check for a successor UNDER the write lock. The check at the top runs before the lock, so two
+        # tabs (or both workers) releasing the same overdue item could each pass it and spawn two next cycles.
+        dup = c.execute("SELECT id, data FROM projects "
+                        "WHERE json_extract(data,'$.recurrence_parent')=? LIMIT 1", (pid,)).fetchone()
+        if dup:
+            existing = json.loads(dup["data"]); existing["id"] = dup["id"]
+            existing["_childIds"] = []; existing["_childSynced"] = 0
+            return existing
         _assign_item_key(c, new_item)   # fresh per-product key - never inherit the parent's (unique index)
         new_id = _insert_project(c, new_item)
         _save_project(c, new_id, {**new_item, "id": new_id})
@@ -15897,6 +16084,102 @@ def spawn_recurrence(pid: int, body: dict = Body({}), auth: dict = Depends(requi
     result["_childIds"]     = []
     result["_childSynced"]  = sync_result.get("updated", 0)
     return result
+
+
+# ── D4 (code review 2026-12): recurring items are released by the server ─────────────────────────────
+# A recurring item whose due date has come (a weekend due date counts from the Monday after) and is not
+# finished is set to the Org's Released status with releaseDate = its due date, and its next cycle is
+# spawned. This used to run in runAutoNotifications on EVERY page load in EVERY open tab, as whoever had
+# Flow open (editors included), racing itself and stalling when nobody opened Flow. It now runs from the
+# `--sync-jira` systemd timer (every 5 minutes) for every Org, Jira or not. Audited as RECUR_ACTOR.
+RECUR_ACTOR = "System"
+
+def _recur_release_day(due_iso: str):
+    """The day a recurring item is released: its due date, or the Monday after a Saturday/Sunday due date
+    (the client's nextMonday rule). None for a missing or unreadable date."""
+    from datetime import date as _date, timedelta as _td
+    try:
+        d = _date.fromisoformat(str(due_iso or "")[:10])
+    except ValueError:
+        return None
+    wd = d.weekday()   # Mon=0 .. Sun=6
+    return d + _td(days=2) if wd == 5 else d + _td(days=1) if wd == 6 else d
+
+def _auto_release_recurring(team: str, today_iso: str = None) -> dict:
+    """Release every due, unfinished recurring item in one Org and spawn each next cycle. Idempotent: a
+    released item is terminal, and spawn_recurrence returns the existing successor instead of a second."""
+    from datetime import date as _date
+    today = _date.fromisoformat(today_iso or _today_mt_key())
+    out = {"released": 0, "spawned": 0, "errors": 0}
+    with db(team) as c:
+        cfg = {r["key"]: json.loads(r["value"]) for r in c.execute(
+            "SELECT key, value FROM config WHERE key IN ('statusIsActive','statusIsReleased','statusIsBlocked',"
+            "'statusIsTerminal','statusIsOffFlow','statusIsWaiting','statusIsParked')").fetchall()}
+        cands = [r["id"] for r in c.execute(
+            "SELECT id FROM projects WHERE COALESCE(json_extract(data,'$.recurrence'),'none') NOT IN ('none','')"
+        ).fetchall()]
+    released = next((k for k, v in (cfg.get("statusIsReleased") or {}).items() if v), "")
+    terminal = cfg.get("statusIsTerminal") or {}
+    if not released or not cands:
+        return out
+    for pid in cands:
+        try:
+            with db(team, immediate=True) as c:
+                row = c.execute("SELECT data FROM projects WHERE id=?", (pid,)).fetchone()
+                if not row:
+                    continue
+                p = json.loads(row["data"])
+                if (p.get("recurrence") or "none") == "none" or terminal.get(p.get("status") or ""):
+                    continue
+                day = _recur_release_day(p.get("due"))
+                if not day or today < day:
+                    continue
+                old = dict(p)
+                p["status"] = released
+                p["releaseDate"] = p.get("due")
+                now_ts = datetime.now(timezone.utc).isoformat()
+                _item_save_rules(c, pid, old, p, cfg, RECUR_ACTOR, now_ts)
+                _save_project(c, pid, p, now_ts)
+            write_audit(team, "update", RECUR_ACTOR, pid, p.get("name", ""),
+                        {"status": {"from": old.get("status"), "to": released},
+                         "releaseDate": {"from": old.get("releaseDate"), "to": p.get("releaseDate")},
+                         "reason": "recurring item past its due date"})
+            out["released"] += 1
+            try:
+                _notify_item_update(team, pid, old, {**p, "id": pid}, RECUR_ACTOR)
+            except Exception as e:
+                log.warning(f"[AutoRelease] notify failed for {team} #{pid}: {e}")
+            r = spawn_recurrence(pid, {}, {"team": team, "username": RECUR_ACTOR, "role": "admin"})
+            if r and r.get("id"):
+                out["spawned"] += 1
+        except Exception as e:
+            out["errors"] += 1
+            log.warning(f"[AutoRelease] {team} #{pid}: {e}")
+    if out["released"]:
+        _rollup_sync_safe(team, RECUR_ACTOR)
+    return out
+
+def run_recurring_release(verbose: bool = False, only_team: str = None) -> dict:
+    """D4: the timer entry point - every Org, each on its own (one bad DB never stops the rest)."""
+    out = {}
+    try:
+        teams = [d for d in sorted(os.listdir(TENANTS_DIR))
+                 if os.path.exists(os.path.join(TENANTS_DIR, d, "roadmap.db"))]
+    except FileNotFoundError:
+        teams = []
+    for team in teams:
+        if only_team and team != only_team:
+            continue
+        try:
+            res = _auto_release_recurring(team)
+        except Exception as e:
+            res = {"error": str(e)[:300]}
+            log.warning(f"[AutoRelease] {team}: {e}")
+        if res.get("released") or res.get("error") or res.get("errors"):
+            out[team] = res
+            if verbose:
+                print(f"[auto-release] {team}: {json.dumps(res)}")
+    return out
 
 @app.post("/api/projects/{pid}/sync-children-status")
 def sync_children_status_endpoint(pid: int, body: dict = Body({}),
@@ -16851,9 +17134,14 @@ def run_jira_sync(verbose: bool = False, only_team: str = None, force: bool = Fa
     for team in sorted(os.listdir(TENANTS_DIR)):
         if (only_team and team != only_team) or not os.path.exists(team_db_path(team)):
             continue
-        with db(team) as c:
-            cfg = {r["key"]: json.loads(r["value"]) for r in
-                   c.execute("SELECT key, value FROM config WHERE key IN ('jiraEnabled','jiraSyncConfig')")}
+        try:   # D2: one Org's unreadable DB must not stop the sync for the others
+            with db(team) as c:
+                cfg = {r["key"]: json.loads(r["value"]) for r in
+                       c.execute("SELECT key, value FROM config WHERE key IN ('jiraEnabled','jiraSyncConfig')")}
+        except Exception as e:
+            log.warning(f"[jira-sync] {team}: could not read its config, skipped: {e}")
+            out[team] = {"error": str(e)[:300]}
+            continue
         sync_cfg = cfg.get("jiraSyncConfig") or {}
         if cfg.get("jiraEnabled") is False or not sync_cfg.get("enabled"):
             continue
@@ -17580,6 +17868,10 @@ if __name__ == "__main__":
     # JIRA-SERVER-SYNC-1: background Jira sync (systemd timer every 5 min): sync due Orgs + exit.
     if "--sync-jira" in sys.argv:
         _only = sys.argv[sys.argv.index("--team") + 1] if "--team" in sys.argv[:-1] else None
+        try:   # D4: release due recurring items first (every Org, Jira or not), then the Jira sync
+            run_recurring_release(verbose=True, only_team=_only)
+        except Exception as e:
+            print(f"[auto-release] failed: {e}")
         run_jira_sync(verbose=True, only_team=_only, force="--force" in sys.argv)
         sys.exit(0)
     # EXEC-DECK-1: monthly exec slides (systemd timer on the 1st): build + email + exit.

@@ -8231,8 +8231,8 @@ async function createJiraIssueFromModalForItem(p){
       project_key: projectKey, issue_type: issueType,
       username: getUsername(), roadmap_base_url: location.origin
     });
-    // Immediately persist ticket to item
-    p.jiraTickets = [...(p.jiraTickets||[]), result.key];
+    // Immediately persist ticket to item (D6: a retried create can return a key the item already has)
+    if(!(p.jiraTickets||[]).includes(result.key)) p.jiraTickets = [...(p.jiraTickets||[]), result.key];
     // Plain PUT on purpose: the Jira issue already exists, so the link must not be lost to a conflict prompt.
     // ITEM-PAGE-PARITY-1 Stage 3: keep the server copy (new updated_ts) so the next guarded edit is not a self-conflict.
     const savedP = await API.put('/api/projects/'+p.id, {...p, _username: getUsername()});
@@ -8247,7 +8247,8 @@ async function createJiraIssueFromModalForItem(p){
     // JIRA-CHILD-SUBTASK-1: say where it went (or why it is not under the parent).
     const _where = result.placed ? ` ${result.placed}` : '';
     const _why = result.loose ? ` (not under a parent: ${result.loose})` : '';
-    showToast(`Jira issue ${result.key} created${_where} and linked${_why}`);
+    if(result.reused) showToast(`Jira issue ${result.key} was already created by an earlier try - linked it, no second issue made`);
+    else showToast(`Jira issue ${result.key} created${_where} and linked${_why}`);
     return result.key;   // CREATED-TOAST-1: the create flow folds this into its "Item created" toast
   } catch(e){
     // JIRA-ISSUETYPE-1: show the server's detail, not the raw {"detail":...} JSON body.
@@ -13676,48 +13677,9 @@ async function runAutoNotifications(){
 
   }
 
-  // ── AUTO-RELEASE recurring items past their due date ──────────────────────
-  // Any recurring item whose due date has passed and isn't yet terminal
-  // gets auto-released and spawns the next recurrence cycle.
-  const releasedStatus = getReleasedStatus();
-  if(releasedStatus){
-    for(const p of projects){
-      // Hidden recurring items (e.g. background "Maintenance Track" cycles) ARE
-      // auto-released - the recurrence filter below is the only gate, so hidden
-      // Jira-child items (recurrence 'none') are still excluded. Before 4.10.4 a
-      // `if(p.hidden) continue` here silently stalled every hidden recurring chain.
-      if(!p.recurrence || p.recurrence === 'none') continue;
-      if(isTerminalStatus(p.status)) continue;
-      const dueD = nextMonday(parseD(p.due));
-      if(!dueD || now < dueD) continue;  // not yet due
-
-      // Auto-release: stamp releaseDate = due date, set status to Released
-      try {
-        const updated = {
-          ...p,
-          status:      releasedStatus,
-          releaseDate: p.due,
-          _username:   'System'
-        };
-        await API.put('/api/projects/' + p.id, updated);
-        // Reload projects so local state is current
-        const fresh = await API.get('/api/all');
-        if(fresh?.projects) projects = fresh.projects;
-        // Spawn next recurrence cycle (also syncs Jira child statuses)
-        try {
-          await API.post('/api/projects/' + p.id + '/recur', {});
-          showToast(`"${p.name}" auto-released and next cycle created`);
-        } catch(e){
-          console.warn('[AutoRelease] spawn recurrence failed for', p.id, e);
-        }
-        // Reload after spawn so new cycle appears immediately
-        const fresh2 = await API.get('/api/all');
-        if(fresh2?.projects) projects = fresh2.projects;
-      } catch(e){
-        console.warn('[AutoRelease] failed for item', p.id, e);
-      }
-    }
-  }
+  // D4 (code review 2026-12): recurring items past their due date are released, and their next cycle
+  // spawned, by the server (`--sync-jira` timer, every 5 minutes, every Org). This used to run here on
+  // every page load in every open tab, as whoever had Flow open.
 
   await loadActivities();
 }
@@ -15229,7 +15191,11 @@ document.getElementById('listBulkApply')?.addEventListener('click', async ()=>{
   btn.disabled = true; btn.textContent = 'Applying…';
   try {
     const r = await API.post('/api/items/bulk', { ids, patch: { [field]: value } });
-    if(typeof showToast==='function') showToast(`Updated ${r.updated} item${r.updated!==1?'s':''}`, 'success');
+    // D3: items the server refused (locked status, an editor status rule) are named instead of silently left out.
+    const sk = r.skippedWhy || [];
+    let msg = `Updated ${r.updated} item${r.updated!==1?'s':''}`;
+    if(sk.length) msg += `. Skipped ${sk.length}: ${sk.slice(0,3).map(s=>s.key).join(', ')}${sk.length>3?'...':''} (${sk[0].why})`;
+    if(typeof showToast==='function') showToast(msg, sk.length ? 'warning' : 'success', sk.length ? 8000 : 3500);
     await renderList();
   } catch(e){ alert('Bulk update failed: ' + (e.message||e)); }
   finally { btn.disabled = false; btn.textContent = 'Apply'; }
