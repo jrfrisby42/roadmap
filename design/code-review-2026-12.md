@@ -136,6 +136,8 @@ Built on branch `stage2-lost-edits` (2026-12-15), not yet deployed - held for an
 
 ## Stage 3 - dead code (no user impact, ~1,000 lines)
 
+Built on branch `stage3-dead-code` (on top of Stage 2, 2026-12-15), not yet deployed: ~306 client lines and ~175 server lines removed. Kept, on purpose: the startup migrations (`_migrate_passwords` hashes the plaintext password a NEW Org's admin is seeded with; the others seed new Orgs too); `/api/jira/pull-all` + `pull-now` (the two steps of the server sync job, handy by hand); `pull-candidates` + `pull-plan` (the only dry run of a Jira pull, tested); `/api/capacity-overrides/effective` + `get_effective_capacity` (Team Calendar, goes with Stage 4); the AC one-time clean-ups `_ac_clear_*` (go with Stage 4's Activity Center retirement). ARCHITECTURE.md was already correct about bcrypt + 7-day sliding tokens.
+
 Client (all grep-verified, name appears only at its definition):
 `openItemPageFromModal`, `updateMyAccountBtn`, `_listResetColOrder`, `kpiCard`,
 `openItemPageModal`, `fetchJiraStatusesForPage`, `runManualPullSyncAll`,
