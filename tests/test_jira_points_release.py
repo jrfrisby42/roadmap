@@ -80,25 +80,6 @@ def test_sync_copies_points_and_reports_the_change(client, admin_headers, monkey
 
 
 # ── one-time points backfill ──────────────────────────────────────────────────────────────────────────
-def test_points_backfill_writes_preserves_token_and_is_idempotent(team, monkeypatch):
-    monkeypatch.setattr(server, "jira_configured", lambda: True)
-    monkeypatch.setattr(server, "_jira_search_all", lambda jql, fields, cap=2000:
-                        [{"key": "FRAZ-1", "fields": {"customfield_10014": 5}}, {"key": "FRAZ-2", "fields": {}}])
-    with server.db(team) as c:
-        a = server._insert_project(c, {"name": "A", "status": "New", "jiraTickets": ["FRAZ-1"]})
-        b = server._insert_project(c, {"name": "B", "status": "New", "jiraTickets": ["FRAZ-2"], "storyPoints": 2})
-        ts_a = c.execute("SELECT updated_ts FROM projects WHERE id=?", (a,)).fetchone()[0]
-    dry = server._jira_backfill_story_points(team, "admin", dry=True)
-    assert dry["toWrite"] == 1 and dry["written"] == 0
-    r = server._jira_backfill_story_points(team, "admin")
-    assert r["written"] == 1 and r["jiraHasPoints"] == 1
-    with server.db(team) as c:
-        ra = c.execute("SELECT data, updated_ts FROM projects WHERE id=?", (a,)).fetchone()
-        rb = json.loads(c.execute("SELECT data FROM projects WHERE id=?", (b,)).fetchone()[0])
-    assert json.loads(ra[0])["storyPoints"] == 5 and ra[1] == ts_a and rb["storyPoints"] == 2   # empty Jira keeps 2
-    assert server._jira_backfill_story_points(team, "admin")["written"] == 0
-
-
 def test_server_sync_runs_the_release_date_fill(team, monkeypatch):
     calls = []
     monkeypatch.setattr(server, "jira_configured", lambda: True)

@@ -407,14 +407,6 @@ def valid_team(team: str) -> bool:
         return False
     return os.path.isdir(os.path.join(TENANTS_DIR, team))
 
-def resolve_team(x_team: Optional[str]) -> str:
-    """Extract and validate the team slug from the X-Team header."""
-    team = (x_team or "").strip().lower()
-    team = re.sub(r"[^a-z0-9]", "", team)
-    if not team or not valid_team(team):
-        raise HTTPException(400, f"Unknown team: '{x_team}'. Check your team name.")
-    return team
-
 # ── Password hashing ──────────────────────────────────────────────────────────
 try:
     import bcrypt as _bcrypt
@@ -956,6 +948,7 @@ def _init_status_since(c, team: str):
     _mark_migration_done(c, "kanban_age_backfill")                                                        # DML: adjacent, same txn
     log.info(f"[KANBAN-AGE-1] status_since backfilled {len(rows)} items for team '{team}'")
 
+# ── Per-Organization database: schema, defaults, migrations ─────────────────────────────────────────
 def init_team_db(team: str):
     if team in _initialized_teams:
         return
@@ -4723,6 +4716,7 @@ async def client_log(request: FRequest, auth: dict = Depends(require_auth)):
                 json.dumps(body.get("trace"))[:6000])
     return {"ok": True}
 
+# ── /api/all: everything the page needs in one call ─────────────────────────────────────────────────
 @app.get("/api/all")
 def get_all(auth: dict = Depends(require_auth)):
     # PHASE B BOUNDARY: reads are NOT scoped for Contributors in Phase A - a Contributor
@@ -12972,12 +12966,6 @@ def jira_pull_sync(pid: int, body: dict = Body({}), x_team: Optional[str] = Head
         "statusChange": {"from": old_status, "to": best_new_status} if any_changed else None,
     }
 
-@app.post("/api/jira/sync-status/{pid}")
-def sync_jira_to_roadmap(pid: int, body: dict = Body({}), x_team: Optional[str] = Header(None),
-                         auth: dict = Depends(require_role("admin", "editor"))):
-    """Legacy alias → full pull sync."""
-    return jira_pull_sync(pid, body, x_team, auth)
-
 def _is_terminal(status: str, team: str) -> bool:
     """Check if a status is terminal using the team's statusIsTerminal config.
     The reserved system statuses (Transferred, Duplicate) are terminal by construction - they are
@@ -14388,7 +14376,7 @@ def jira_pull_now(body: dict = Body({}), auth: dict = Depends(require_role("admi
             "sprintsMirrored": (sprint_mirror or {}).get("mirrored", 0),
             "membershipChanged": (sprint_membership or {}).get("changed", 0)}
 
-# ── RELEASE-DATE-1: one-time backfill of releaseDate from Jira's Done resolutiondate ──────────────────
+# ── RELEASE-DATE-1: fill releaseDate from Jira's Done resolutiondate (every Jira sync run) ────────────
 def _jira_backfill_release_dates(team, actor, dry=False):
     """One-time, idempotent, re-runnable backfill. Scope: terminal items with a Jira ticket and NO
     releaseDate - PULLED and PUSHED. Writing releaseDate to a pushed (non-jiraSource) item is a STATED
@@ -14488,164 +14476,10 @@ def _jira_backfill_release_dates(team, actor, dry=False):
 
 @app.post("/api/jira/backfill-release-dates")
 def jira_backfill_release_dates(body: dict = Body({}), auth: dict = Depends(require_role("admin"))):
-    """RELEASE-DATE-1: one-time idempotent backfill of releaseDate from Jira's Done resolutiondate over
+    """RELEASE-DATE-1: idempotent fill (run on every Jira sync, also from this admin route) of releaseDate from Jira's Done resolutiondate over
     terminal items with a ticket and no releaseDate (pulled + pushed - pushed is a stated exception,
     counted + audited). {dryRun?: bool} reports the write plan without writing. Admin only. No notifications."""
     return _jira_backfill_release_dates(auth["team"], auth["username"], dry=bool((body or {}).get("dryRun")))
-
-# ── JIRA-REPORTER-PULL-1: one-time reporter backfill for pulled items ────────────────────────────────
-def _jira_backfill_pull_reporters(team, actor, dry=False):
-    """Set the reporter of every PULLED item (jiraSource "pull") to its Jira issue's reporter, mapped like
-    the pull does. Only the reporter changes; a Jira issue with no reporter leaves Flow's alone. Idempotent;
-    updated_ts preserved; no notifications; a search failure aborts with zero writes. One summary audit row."""
-    if not jira_configured():
-        raise HTTPException(503, "Jira not configured")
-    ctx = _pull_context(team)
-    with db(team) as c:
-        rows = c.execute("SELECT id, data FROM projects ORDER BY id").fetchall()
-    cand = {}
-    for r in rows:
-        p = json.loads(r["data"])
-        t = (p.get("jiraTickets") or [None])[0]
-        if p.get("jiraSource") == _PULL_JIRA_SOURCE and t:
-            cand[r["id"]] = t
-    keys = sorted(set(cand.values()))
-    rep_of = {}
-    for i in range(0, len(keys), 90):
-        try:
-            for iss in _jira_search_all("key in (" + ", ".join(keys[i:i + 90]) + ")", "reporter"):
-                rep_of[iss.get("key")] = _jira_reporter_to_flow((iss.get("fields") or {}).get("reporter"),
-                                                                ctx["assignee_map"], ctx.get("users_by_email"), ctx.get("users"))
-        except Exception as e:
-            log.warning(f"[ReporterBackfill] search failed, aborting with zero writes: {e}")
-            return {"aborted": True, "reason": f"Jira search failed: {e}", "written": 0}
-    users = {u.get("username") for u in ctx.get("users") or [] if u.get("username")}
-    out = {"candidates": len(cand), "jiraHasReporter": 0, "toWrite": 0, "written": 0, "toFlowUser": 0,
-           "toNameOnly": 0, "dryRun": dry, "from": {}, "to": {}}
-    changes = {}
-    with db(team) as c:
-        if not dry:
-            c.execute("BEGIN IMMEDIATE")
-        for pid, key in cand.items():
-            new = rep_of.get(key) or ""
-            if not new:
-                continue
-            out["jiraHasReporter"] += 1
-            cur = c.execute("SELECT data, updated_ts FROM projects WHERE id=?", (pid,)).fetchone()
-            if not cur:
-                continue
-            p = json.loads(cur["data"])
-            old = p.get("reporter") or ""
-            if old == new:
-                continue
-            out["toWrite"] += 1
-            out["toFlowUser" if new in users else "toNameOnly"] += 1
-            out["from"][old] = out["from"].get(old, 0) + 1
-            out["to"][new] = out["to"].get(new, 0) + 1
-            if dry:
-                continue
-            changes[str(pid)] = {"jiraKey": key, "from": old, "to": new}
-            p["reporter"] = new
-            _save_project(c, pid, p, cur["updated_ts"])
-            out["written"] += 1
-        if changes:
-            _write_audit_c(c, "jira:reporter-backfill", actor, None, "", changes={"items": changes})
-    return out
-
-@app.post("/api/jira/backfill-pull-reporters")
-def jira_backfill_pull_reporters(body: dict = Body({}), auth: dict = Depends(require_role("admin"))):
-    """JIRA-REPORTER-PULL-1: one-time backfill of pulled items' reporter from Jira. {dryRun?: bool}. Admin only."""
-    return _jira_backfill_pull_reporters(auth["team"], auth["username"], dry=bool((body or {}).get("dryRun")))
-
-# ── JIRA-POINTS-1: one-time story-points backfill ────────────────────────────────────────────────────
-def _jira_backfill_story_points(team, actor, dry=False):
-    """Copy story points from Jira onto every item linked to a ticket (primary ticket; pulled AND
-    Flow-created; any status) where Jira has a value that differs. Idempotent; an empty Jira value never
-    clears Flow's. updated_ts is preserved (a few hundred writes must not churn Recent or 409 open editors);
-    no notifications. A search failure aborts with zero writes. One summary audit row."""
-    if not jira_configured():
-        raise HTTPException(503, "Jira not configured")
-    with db(team) as c:
-        rows = c.execute("SELECT id, data FROM projects ORDER BY id").fetchall()
-    cand = {}
-    for r in rows:
-        t = (json.loads(r["data"]).get("jiraTickets") or [None])[0]
-        if t:
-            cand[r["id"]] = t
-    keys = sorted(set(cand.values()))
-    pts = {}
-    for i in range(0, len(keys), 90):
-        try:
-            for iss in _jira_search_all("key in (" + ", ".join(keys[i:i + 90]) + ")", ",".join(_JIRA_POINTS_FIELDS)):
-                v = _jira_points(iss.get("fields"))
-                if v is not None:
-                    pts[iss.get("key")] = v
-        except Exception as e:
-            log.warning(f"[PointsBackfill] search failed, aborting with zero writes: {e}")
-            return {"aborted": True, "reason": f"Jira search failed: {e}", "written": 0}
-    out = {"candidates": len(cand), "jiraHasPoints": 0, "toWrite": 0, "written": 0, "dryRun": dry}
-    changes = {}
-    with db(team) as c:
-        if not dry:
-            c.execute("BEGIN IMMEDIATE")
-        for pid, key in cand.items():
-            if key not in pts:
-                continue
-            out["jiraHasPoints"] += 1
-            cur = c.execute("SELECT data, updated_ts FROM projects WHERE id=?", (pid,)).fetchone()
-            if not cur:
-                continue
-            p = json.loads(cur["data"])
-            if p.get("storyPoints") == pts[key]:
-                continue
-            out["toWrite"] += 1
-            if dry:
-                continue
-            changes[str(pid)] = {"jiraKey": key, "from": p.get("storyPoints"), "to": pts[key]}
-            p["storyPoints"] = pts[key]
-            _save_project(c, pid, p, cur["updated_ts"])
-            out["written"] += 1
-        if changes:
-            _write_audit_c(c, "jira:points-backfill", actor, None, "", changes={"items": changes})
-    return out
-
-# ── POINTS-ESTIMATE-1: one-time catch-up for items that already have points ──────────────────────────
-def _points_estimate_catchup(team, actor, dry=False):
-    """Apply the Org's points table to existing items that have points and whose estimate is missing or
-    still the form default (2 weeks) - nearly every estimate on development was that default, not a choice.
-    Any other estimate looks hand-typed and is left alone (counted). Same rules as the live hook (open items,
-    Jira-dated pulled items skipped). One audit row per changed item; updated_ts refreshed (dates move)."""
-    out = {"withPoints": 0, "toChange": 0, "keptHandTyped": 0, "written": 0, "dryRun": dry, "sample": []}
-    with db(team) as c:
-        cfg = {r["key"]: json.loads(r["value"]) for r in
-               c.execute("SELECT key, value FROM config WHERE key IN ('pointsEstimate','statusIsTerminal')")}
-        pe, term = cfg.get("pointsEstimate"), cfg.get("statusIsTerminal") or {}
-        if not (isinstance(pe, dict) and pe.get("enabled")):
-            return {**out, "reason": "pointsEstimate is not enabled for this Organization"}
-        if not dry:
-            c.execute("BEGIN IMMEDIATE")
-        for r in c.execute("SELECT id, data FROM projects ORDER BY id").fetchall():
-            p = json.loads(r["data"])
-            if p.get("storyPoints") in (None, "", 0):
-                continue
-            out["withPoints"] += 1
-            if p.get("dueWeeksSource") != "points" and p.get("dueWeeks") not in (None, "", 2, 2.0, "2"):
-                out["keptHandTyped"] += 1
-                continue
-            before = {k: p.get(k) for k in ("dueWeeks", "testWeeks", "due")}
-            if not _apply_points_estimate(p, pe, term):
-                continue
-            out["toChange"] += 1
-            after = {k: p.get(k) for k in ("dueWeeks", "testWeeks", "due")}
-            if len(out["sample"]) < 8:
-                out["sample"].append({"itemKey": p.get("itemKey"), "points": p.get("storyPoints"), "before": before, "after": after})
-            if dry:
-                continue
-            _save_project(c, r["id"], p, None)
-            _write_audit_c(c, "points-estimate", actor, r["id"], p.get("name", ""),
-                           changes={k: {"from": before[k], "to": after[k]} for k in before if before[k] != after[k]})
-            out["written"] += 1
-    return out
 
 # ── JIRA-PULL-1 Stage 6: parent hierarchy ────────────────────────────────────────────────────────────
 # Set `parent` on pulled items so the Jira hierarchy survives into Flow. Same invariant as Stage 5: only
@@ -16185,18 +16019,6 @@ def run_recurring_release(verbose: bool = False, only_team: str = None) -> dict:
             if verbose:
                 print(f"[auto-release] {team}: {json.dumps(res)}")
     return out
-
-@app.post("/api/projects/{pid}/sync-children-status")
-def sync_children_status_endpoint(pid: int, body: dict = Body({}),
-                                   auth: dict = Depends(require_role("admin", "editor"))):
-    """On-demand: re-check Jira status for all children of a recurring item
-    and mark released ones as Released in the roadmap."""
-    team = auth["team"]
-    with db(team) as c:
-        row = c.execute("SELECT data FROM projects WHERE id=?", (pid,)).fetchone()
-    if not row: raise HTTPException(404, "Item not found")
-    result = _sync_recurrence_child_statuses(pid, team, auth["username"])
-    return result
 
 
 # ══════════════════════════════════════════════════════════════════════════════
