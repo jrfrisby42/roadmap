@@ -1,5 +1,6 @@
 """PLANNING-JIRA-SEARCH-1: a pasted Jira key filters the planning backlog and the add-to-release
-picker to the matching item. Filter only, never jump; no key detection; List server-FTS untouched.
+picker to the matching item (that picker was removed as dead code in Stage 3 of the 2026-12 review;
+the backlog half stays). Filter only, never jump; no key detection; List server-FTS untouched.
 
 Client-only, additive one-line haystack extensions (same shape as JIRA-LOOKUP-1's itemMatchesSearch
 parity). Source-assertions against roadmap.html.
@@ -61,12 +62,6 @@ def test_backlog_search_is_filter_not_jump():
 
 
 # ── release-pane (add-to-release) search now includes jiraTickets ────────────────
-def test_release_pane_search_matches_jira_key():
-    h = _html()
-    assert ("String(p.itemKey||'').toLowerCase().indexOf(q)>=0 || "
-            "(p.jiraTickets||[]).join(' ').toLowerCase().indexOf(q)>=0") in h
-
-
 # ── invariants ───────────────────────────────────────────────────────────────────
 def test_backlog_structural_filters_untouched():   # INVARIANT
     b = _fn_body("backlogItems")
