@@ -18,6 +18,96 @@ this machine; trust the exit code. New file: `tests/test_stage2_lost_edits.py` (
 
 ---
 
+## Round 2 (2026-12-15): fixes for your review
+
+Your first review is answered here; the original request follows below, unchanged. Again **review only**.
+
+| Where | Commit | What |
+|---|---|---|
+| `stage2-lost-edits` | `29378d0` | Stage 2 fixes #1-#10 + the two server nits |
+| `stage3-dead-code` | merge `8c6be5a`, then the nits commit (this note) | Stage 2 merged in; Stage 3 docs/leftovers |
+
+Diff to review: `git diff 76938b8..stage2-lost-edits` (Stage 2 fixes), then `git diff a6b9648..stage3-dead-code`
+(the merge plus the Stage 3 nits). New tests: `tests/test_stage2_review_fixes.py` (27). On the pre-fix code
+25 of them fail; the 2 that pass are guards (a single close still emails; a same-Org import keeps its rows).
+Full suite on `stage2-lost-edits` @ `29378d0`: 2,120 tests, exit 0.
+
+**#1 Recurring release and Transferred / Duplicate (fixed).** `_auto_release_recurring` skips
+`RESERVED_TERMINAL_STATUSES` as well as the Org's terminal map. Test: both reserved statuses, nothing released or
+spawned.
+
+**#2 AssetHub lost edits (fixed).** `link_asset` (its write block), `unlink_asset`, `create_item_request` (the
+queued entry) and `refresh_item_request_status` (the write after the AssetHub call) now use `immediate=True`.
+`refresh_asset_links` reads the item, calls AssetHub with no connection open, then re-reads under the lock and
+merges only the fresh `assetCache` entries of assets still linked. `_drive_request_send` was already locked.
+Tests: a status change made during the AssetHub call survives; an asset unlinked meanwhile is not brought back.
+
+**#3 bcrypt under the lock (fixed).** New `_prehash_users(body)` hashes plaintext passwords in place before
+`set_config` (users) and `bulk_import` take the lock; `_guard_users_write` keeps its own hashing as a fallback for
+callers that do not hold the lock. `reset_password_with_token` hashes first. Tests: each path calls the hash
+while another connection can still take the write lock.
+
+**#4 First-run backlog (checked on prod, read-only).** Recurring, unfinished items due on or before 2026-12-15
+(weekend rule applied): **ops 3** (all in New: PLN-9 due 11-20, PLN-10 due 12-01, K12-12 due 12-14), every other
+Org 0. No reserved-status items are past due anywhere. So the first run releases 3 items and spawns 3.
+
+**#5 Bulk close emails (J.R.'s decision: no reporter emails from bulk).** `bulk_update_items` no longer calls
+`_notify_reporter_status`. Watchers still get their in-app notification; a single close still emails.
+Tests for both.
+
+**#6 Lock with nothing to write (fixed).** `_fire_due_reminders`, `_baseline_auto`, `_backfill_item_keys` and
+`_backfill_item_departments` look on a plain connection first and lock (and look again) only when there is work.
+Tests hold the write lock elsewhere and record any lock request: none.
+
+**#7 Import (fixed as you suggested, plus the smaller points).**
+- `_IMPORT_ITEM_TABLES` (comments, activities, notifications, watchers, item_access_grants, recent_views,
+  item_assets, item_departments, status_since) lose every row whose item is not in the file.
+- The client export now carries `_team`; the import sends it as `sourceTeam`. A file from **another** Org keeps
+  none of this Org's per-item rows (ids are still kept, so the file's own links hold). A file naming **no** Org
+  (exports from before this change) keeps the rows of kept ids but drops **all** access grants.
+- `_import_item_id`: digit strings are kept; an id over 2^63-1 is a 422 before anything is deleted.
+- Key counters move past the highest imported key per prefix.
+
+Please check: is dropping grants for an unnamed file the right default (a same-Org restore of an old export then
+loses Contributor grants until the next mention or assignment)?
+
+**#8 Jira create retry (all four gaps).**
+- Type: the property now records the requested type (`{team, item, type}`); a marker asking for a different
+  type is not reused. (Matching the created type would miss a child Jira made a Sub-task.) Old markers without
+  `type` still match.
+- Deliberate second issue: the client sends `known_keys` (the item's keys as the page shows them); those are
+  never "reused".
+- Lag / in flight: `jira:create-start` is written before the POST and `jira:create-failed` on any failure. A
+  retry while the last attempt is a `start` under 120s old gets 409 ("still waiting for Jira"); after a failed
+  or stale attempt the search is tried 3 times, 2s apart. I did not use `reconcileIssues` (it needs the issue
+  id, which is what we are looking for).
+- Paging: up to 5 pages of 100 via `nextPageToken`.
+- Remote link: `_jira_add_remote_link` is shared by create and reuse; on reuse it GETs the links first and adds
+  ours only if missing.
+
+Please check: the 409 wording and the 120s window, and whether audit rows are the right home for the attempt
+markers (they show in the audit log as `jira:create-start` / `jira:create-failed`).
+
+**#9 Blocked flag (fixed).** One helper, `_clear_blocked_flags(team, pids, actor)`, used by `update_project`, the
+bulk edit (every saved item whose status is not the Blocked status, matching the single save) and the recurring
+release (when an item is released out of Blocked).
+
+**#10 Smaller lost updates (fixed).** `put_sprints` checks the mirrored sprints and writes in one locked block,
+reading the list on that connection. The `_do_sync_children` re-parent decides again on the locked re-read
+(still linked, still under another parent) and skips the audit row when it did not move. `seed_jira_assignee_map`
+adds only entries that were not in the map it first read, so one removed during the Jira call stays removed.
+
+**Nits.** `BEGIN IMMEDIATE` moved inside `db()`'s try. `BOOT_FAILED` is returned by `/api/system/status`
+(`bootFailed`, operator-only). Stage 3: ARCHITECTURE.md routes table (removed rows gone; pull-all shown as admin;
+sync-now and pull-now added), the stale comments in roadmap.html and CLAUDE.md, the
+`_jira_backfill_release_dates` docstring, the unused `_seed`, the three empty test headers, and the orphaned
+`.frz-pdot` rule (and its comment) are fixed.
+
+Not changed: `/api/jira/pull-all` and `pull-now` stay (your note: J.R.'s call, keeping them is reasonable). The
+editor overdue-recurring exception stays for one release, as you advised.
+
+---
+
 ## Stage 2 - edits that could be lost
 
 ### D1. Read-modify-write under the write lock (the biggest change)

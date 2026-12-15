@@ -21862,9 +21862,9 @@ async function syncRoadmapToJira(saved, originalValues){
 
 // Item Page: load Jira section from cache + optionally fetch fresh
 // ── ITEM PAGE: Jira card (linked issues, per-item pull sync) ──────────────────────────────
-// (The live background sync is initJiraSyncConfig → _jiraSyncTimer → runBackgroundJiraSync.
-//  A superseded second engine, startJiraBackgroundSync/_jiraSyncInterval, was removed in
-//  4.13.1 - it was uncalled and had drifted, so it was a trap for future edits.)
+// (The Org's Jira sync runs on the server: the `--sync-jira` timer -> run_jira_sync, and Admin > Jira
+//  "Sync now" runs the same job. The browser no longer syncs on a timer (its two engines were removed in
+//  4.13.1 and in Stage 3 of the 2026-12 review).)
 
 function renderJiraIssueCard(d, canEdit){
   const JCAT = {'indeterminate':'#aaa','new':'#3b8fd4','done':'#22b96e','in-progress':'#e8a000'};
@@ -24434,8 +24434,6 @@ if ('serviceWorker' in navigator) {
   .frz-beta .frz-search-hd { padding:6px 12px; font-size:11px; font-weight:800; text-transform:uppercase; letter-spacing:.4px; color:var(--frz-text-muted); background:var(--frz-bg-app); border-bottom:1px solid var(--frz-border); font-family:ui-monospace,Menlo,monospace; }
   .frz-beta .frz-search-res:hover, .frz-beta .frz-search-res.is-active { background:var(--frz-bg-app); }
   .frz-beta .frz-search-empty { padding:11px 12px; font-size:12px; color:var(--frz-text-muted); }
-  /* Stage 2: project-color dot (single source: projectColor); never tints key text */
-  .frz-beta .frz-pdot { display:inline-block; width:8px; height:8px; border-radius:50%; flex-shrink:0; vertical-align:middle; margin-right:6px; }
 
   /* ── Rich-text editor (Stage 1) ─────────────────────────────────────────────
      .frz-rte is the Description host (replaces .rte-box on /beta when the flag is on).
@@ -33655,9 +33653,8 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
     var done=items.filter(function(p){ return isTerm(p.status); }).length;
     return { total:items.length, done:done, pct:(items.length?Math.round(done/items.length*100):0), items:items };
   }
-  // Fill an expanded release's inline detail: a "+ Add items" header, then each linked item
-  // (miniItemRow WRAPPED with a ✕ remove - miniItemRow itself is untouched/shared). Add + ✕ both
-  // stopPropagation so they don't collapse the row (which also has the .frz-tbl-detail guard).
+  // Fill an expanded release's inline detail with each linked item (miniItemRow). The old "+ Add items"
+  // header and per-item remove went with RELEASE-FROM-SHIPPED-1 (items are added from Shipped).
   // Stage 2b dirty-guard: unsaved release-notes drafts, keyed by release id. An entry exists ONLY
   // while that release's notes textarea differs from its saved baseline (rel.notes). The map survives
   // re-renders + the collapse DOM-wipe, so fillReleaseDetail re-injects the draft instead of resetting
@@ -34094,7 +34091,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
     // REL-TARGET-DATE-1: a release is dated by its target (the month it covers), not the day someone marked it.
     var rels=_releases.slice().sort(function(a,b){ return (b.targetDate||b.releasedDate||'').localeCompare(a.targetDate||a.releasedDate||''); });
     // RELEASES-FILTER-1: with filters on, a release shows only its matching items (counts too) and a release
-    // with none is hidden. Display only: Mark released, release notes and feature flags still use every item.
+    // with none is hidden. Display only: release notes and feature flags still use every item.
     var rf=_planFilters(), rfOn=_planFiltersOn(rf), relTotal=rels.length, prBy={};
     rels.forEach(function(r){
       if(!rfOn){ prBy[r.id]=releaseProgress(r); return; }

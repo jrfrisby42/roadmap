@@ -14554,7 +14554,7 @@ def jira_pull_now(body: dict = Body({}), auth: dict = Depends(require_role("admi
 
 # ── RELEASE-DATE-1: fill releaseDate from Jira's Done resolutiondate (every Jira sync run) ────────────
 def _jira_backfill_release_dates(team, actor, dry=False):
-    """One-time, idempotent, re-runnable backfill. Scope: terminal items with a Jira ticket and NO
+    """Idempotent fill, run by every server Jira sync (run_jira_sync). Scope: terminal items with a Jira ticket and NO
     releaseDate - PULLED and PUSHED. Writing releaseDate to a pushed (non-jiraSource) item is a STATED
     exception to "never modify a non-jiraSource item" (exactly as sprint membership was); every pushed
     write is counted + audited. DONE-ONLY (skips Won't Do / Duplicate / unresolved). Never overwrites an

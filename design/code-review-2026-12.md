@@ -104,6 +104,7 @@ Also reported, not in Stage 1 (later or backlog):
 ## Stage 2 - lost edits / data integrity
 
 Built on branch `stage2-lost-edits` (2026-12-15), not yet deployed - held for an outside review. Tests: `tests/test_stage2_lost_edits.py` (20; 18 fail on the old code, including the three real races).
+Outside review (2026-12-15): 4 fixes + 1 decision + 5 should-fix, all done in `29378d0` (`tests/test_stage2_review_fixes.py`, 27); a bulk close emails no reporter (J.R.). Round 2 is in `design/code-review-2026-12-stage2-3-notes.md`.
 
 - [x] **D1. `db()` reads outside the write lock (verified).** Deferred isolation; the
   SELECT runs before any transaction, the lock is taken at the first UPDATE. ~15 of

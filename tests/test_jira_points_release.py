@@ -79,7 +79,7 @@ def test_sync_copies_points_and_reports_the_change(client, admin_headers, monkey
     assert r2["pointsChanged"] is False                                     # idempotent
 
 
-# ── one-time points backfill ──────────────────────────────────────────────────────────────────────────
+# ── the server sync fills Jira release dates ─────────────────────────────────────────────────────────────────────
 def test_server_sync_runs_the_release_date_fill(team, monkeypatch):
     calls = []
     monkeypatch.setattr(server, "jira_configured", lambda: True)

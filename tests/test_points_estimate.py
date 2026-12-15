@@ -161,7 +161,7 @@ def test_per_item_sync_points_set_the_estimate(client, admin_headers, monkeypatc
     assert p["storyPoints"] == 5 and p["dueWeeks"] == 1 and p["due"] == "2026-10-26"
 
 
-# ── one-time catch-up ─────────────────────────────────────────────────────────────────────────────────
+# ── config key ─────────────────────────────────────────────────────────────────────────────────────────
 def test_config_key_is_registered_and_defaults_off(client, admin_headers):
     cfg = client.get("/api/all", headers=admin_headers).json()["pointsEstimate"]
     assert cfg["enabled"] is False and cfg["rows"][0] == {"upTo": 2, "weeks": 0.142857}

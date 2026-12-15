@@ -47,13 +47,3 @@ def test_pull_uses_the_jira_reporter_else_the_actor(team):
     item, _ = server._construct_pull_item(base, ctx, "jira-sync")
     assert item["reporter"] == "jira-sync"                     # no reporter on the issue -> as before
     assert "reporter" in server._PULL_FETCH_FIELDS.split(",")
-
-
-def _seed(team, pid, key, reporter, source="pull"):
-    p = {"name": f"Item {pid}", "jiraTickets": [key], "reporter": reporter}
-    if source:
-        p["jiraSource"] = source
-    with server.db(team) as c:
-        c.execute("INSERT INTO projects(id, data) VALUES(?, ?)", (pid, json.dumps(p)))
-        server._reindex_project(c, pid, p, "2026-01-01T00:00:00+00:00")
-

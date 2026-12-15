@@ -61,7 +61,6 @@ def test_backlog_search_is_filter_not_jump():
         assert jump not in b, jump                        # no jump, no key detection
 
 
-# ── release-pane (add-to-release) search now includes jiraTickets ────────────────
 # ── invariants ───────────────────────────────────────────────────────────────────
 def test_backlog_structural_filters_untouched():   # INVARIANT
     b = _fn_body("backlogItems")
