@@ -15,6 +15,9 @@ import json
 import threading
 
 import server
+import pytest
+
+pytestmark = pytest.mark.usefixtures("jira_mapped")   # SEC-STAGE1 S5: links must be in a mapped Jira project
 
 
 CTX = {

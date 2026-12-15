@@ -4,6 +4,9 @@ Only when the item has no start; the day Flow observes it (weekend -> Monday); a
 the estimate, an existing due never moves; roll-up parents are skipped; for pulled items Jira's own Start
 date wins. Jira mocked."""
 import server
+import pytest
+
+pytestmark = pytest.mark.usefixtures("jira_mapped")   # SEC-STAGE1 S5: links must be in a mapped Jira project
 
 
 def _jira(client, h, monkeypatch, **item):

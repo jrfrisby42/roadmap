@@ -621,36 +621,30 @@ def decode_password_token(token: str) -> dict:
     except Exception:
         raise HTTPException(400, "This link is invalid or has expired.")
 
-def _is_user_revoked(team: str, username: str) -> bool:
-    """True if `username` exists in the team and carries a revokedAt stamp. Used to
-    enforce revocation on LIVE tokens (T2). Fail-OPEN on any lookup error so a
-    transient DB issue can't lock out every authenticated request - revocation is
-    still guaranteed at token expiry, and login is checked separately."""
-    try:
-        with db(team) as c:
-            row = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
-        users = json.loads(row["value"]) if row else []
-        u = next((u for u in users if u.get("username") == username), None)
-        return bool(u and u.get("revokedAt"))
-    except Exception as e:
-        log.warning(f"[Auth] revocation lookup failed for '{username}'@'{team}': {e}")
-        return False
+_VALID_ROLES = ("viewer", "contributor", "editor", "admin")
+_AUTH_LOOKUP_FAILED = object()
 
-def _user_token_gen(team: str, username: str):
-    """SESSION-SLIDE-1: the user's current token generation (config['users'][*].tokenGen, absent
-    reads as 0). A live per-request lookup, exactly like `_is_user_revoked` - users live in the
-    config blob, not a table, so this is a field on the user record (no schema/column). Returns the
-    int, or **None on any lookup error** so the caller SKIPS the generation check (fail-OPEN): a
-    transient DB issue must not mass-invalidate every token (revocation + expiry still bound it)."""
+def _auth_user_record(team: str, username: str):
+    """SEC-STAGE1 S1: the token holder's CURRENT user record, read once per request (users live in the
+    config blob, not a table). Returns the user dict, None when no such user exists (deleted), or
+    _AUTH_LOOKUP_FAILED on any lookup error. Callers fail OPEN on a lookup error - a transient DB issue
+    must not log out every request (expiry still bounds the token) - but a user who is simply GONE is
+    treated as signed out. Replaces _is_user_revoked + _user_token_gen (T2 / SESSION-SLIDE-1), which
+    each read the users array and both treated a deleted user as live."""
     try:
         with db(team) as c:
             row = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
         users = json.loads(row["value"]) if row else []
-        u = next((u for u in users if u.get("username") == username), None)
-        return int((u or {}).get("tokenGen") or 0)
+        return next((u for u in users if isinstance(u, dict) and u.get("username") == username), None)
     except Exception as e:
-        log.warning(f"[Auth] token-gen lookup failed for '{username}'@'{team}': {e}")
-        return None
+        log.warning(f"[Auth] user lookup failed for '{username}'@'{team}': {e}")
+        return _AUTH_LOOKUP_FAILED
+
+def _bump_token_gen(user: dict) -> int:
+    """SEC-STAGE1 S2: end every existing session for `user` (SESSION-SLIDE-1 generation bump). Called on
+    every password write, so a stolen token does not outlive a password change or reset."""
+    user["tokenGen"] = int(user.get("tokenGen") or 0) + 1
+    return user["tokenGen"]
 
 def require_auth(authorization: Optional[str] = Header(None),
                  x_team: Optional[str] = Header(None),
@@ -674,17 +668,27 @@ def require_auth(authorization: Optional[str] = Header(None),
                 resolved = re.sub(r"[^a-z0-9]", "", (x_team or "").strip().lower())
                 if resolved and resolved != auth["team"]:
                     raise HTTPException(403, "Token team does not match X-Team header")
-            # T2: honor revocation on EXISTING tokens - a revoked user's live token
-            # dies immediately, not just at expiry.
-            if _is_user_revoked(auth["team"], auth["username"]):
-                raise HTTPException(401, "Account access has been revoked. Please contact an admin.")
-            # SESSION-SLIDE-1: token-generation check ("sign out everywhere"). A live lookup, like
-            # revocation - a bumped generation invalidates every prior token for the user. Absent/null
-            # reads as 0, so legacy pre-deploy tokens (gen 0) keep working. None = lookup error ->
-            # skip (fail-open, same posture as revocation).
-            cur_gen = _user_token_gen(auth["team"], auth["username"])
-            if cur_gen is not None and auth.get("gen", 0) != cur_gen:
-                raise HTTPException(401, "Session ended. Please log in again.")
+            # SEC-STAGE1 S1: one live read of the user record decides revocation, token generation AND the
+            # role. The role used to come from the token alone (and renewal re-minted it), so a demoted
+            # admin stayed admin as long as they kept using Flow, and a DELETED user passed every check.
+            urec = _auth_user_record(auth["team"], auth["username"])
+            role = auth["role"]
+            cur_gen = None                      # None = lookup failed -> skip the generation check (fail-open)
+            if urec is not _AUTH_LOOKUP_FAILED:
+                if urec is None:
+                    raise HTTPException(401, "Your username was changed or your account was removed. "
+                                             "Sign in again, or ask an admin for your username.")
+                # T2: honor revocation on EXISTING tokens - a revoked user's live token dies immediately.
+                if urec.get("revokedAt"):
+                    raise HTTPException(401, "Account access has been revoked. Please contact an admin.")
+                # SESSION-SLIDE-1: token-generation check ("sign out everywhere"). A bumped generation
+                # invalidates every prior token. Absent/null reads as 0, so legacy tokens (gen 0) work.
+                cur_gen = int(urec.get("tokenGen") or 0)
+                if auth.get("gen", 0) != cur_gen:
+                    raise HTTPException(401, "Session ended. Please log in again.")
+                # The STORED role wins over the one baked into the token (a role change applies at once).
+                if urec.get("role") in _VALID_ROLES:
+                    role = urec["role"]
             # SSO-COMPANY-1: a Microsoft-linked session goes back through Microsoft once a day (silent while their
             # Microsoft 365 sign-in is live), so someone disabled in Entra loses Flow within a day. The client
             # answers this exact detail by starting the silent re-check.
@@ -700,10 +704,10 @@ def require_auth(authorization: Optional[str] = Header(None),
                     if (auth["expiry"] - int(time.time())) < (_TOKEN_EXPIRY // 2):
                         gen_for_renew = cur_gen if cur_gen is not None else auth.get("gen", 0)
                         response.headers["X-Renew-Token"] = create_token(
-                            auth["team"], auth["username"], auth["role"], gen_for_renew)
+                            auth["team"], auth["username"], role, gen_for_renew)   # S1: the CURRENT role
                 except Exception as e:
                     log.warning(f"[Auth] token renewal skipped: {e}")
-            return {"team": auth["team"], "username": auth["username"], "role": auth["role"]}
+            return {"team": auth["team"], "username": auth["username"], "role": role}
         except HTTPException:
             raise
         except Exception as e:
@@ -3976,6 +3980,11 @@ def _sso_redirect_uri() -> str:
 
 def _sso_safe_ret(ret: str) -> str:
     ret = (ret or "/").strip()
+    # SEC-STAGE1 S7: browsers drop tab/newline/CR (and other control chars) from a URL before resolving it,
+    # so "/\t/evil.example" became "//evil.example" - an open redirect off Flow after a Microsoft sign-in.
+    # Refuse any control character or whitespace outright, then the same-site path rules.
+    if any(ord(ch) < 0x21 or ord(ch) == 0x7f for ch in ret):
+        return "/"
     return ret if (ret.startswith("/") and not ret.startswith("//") and "\\" not in ret and len(ret) < 500) else "/"
 
 def _sso_key_path(co) -> str:
@@ -4238,6 +4247,7 @@ def change_own_password(body: dict = Body(...), auth: dict = Depends(require_aut
     if not user:
         raise HTTPException(404, "User not found")
     user["password"] = hash_password(new_pw)
+    _bump_token_gen(user)   # SEC-STAGE1 S2: a new password ends every session (the client logs out after this)
     with db(team) as c:
         c.execute("UPDATE config SET value=? WHERE key='users'", (json.dumps(users),))
     write_audit(team, "password:change", username)
@@ -4310,6 +4320,7 @@ def set_own_topbar_views(body: dict = Body(...), auth: dict = Depends(require_au
 @app.post("/api/users/{target_username}/password")
 def admin_change_user_password(
     target_username: str,
+    response: Response,
     body: dict = Body(...),
     auth: dict = Depends(require_role("admin"))
 ):
@@ -4336,8 +4347,13 @@ def admin_change_user_password(
     if target_is_admin and not is_primary and caller != target_username:
         raise HTTPException(403, "Only the primary admin can change another admin's password")
     target_user["password"] = hash_password(new_pw)
+    new_gen = _bump_token_gen(target_user)   # SEC-STAGE1 S2: the target's existing sessions end
     with db(team) as c:
         c.execute("UPDATE config SET value=? WHERE key='users'", (json.dumps(users),))
+    if caller == target_username:
+        # An admin resetting their OWN password here keeps this session: hand back a fresh-generation
+        # token the client adopts like a sliding renewal (API._adoptRenewal reads X-Renew-Token).
+        response.headers["X-Renew-Token"] = create_token(team, caller, target_user.get("role", auth["role"]), new_gen)
     write_audit(team, "password:admin_change", caller,
                 changes={"target": target_username, "by_primary": is_primary})
     return {"ok": True}
@@ -4437,6 +4453,7 @@ def reset_password_with_token(body: dict = Body(...)):
             raise HTTPException(400, "This link has already been used or is no longer valid.")
         user["password"] = hash_password(new_pw)
         user["mustChangePassword"] = False
+        _bump_token_gen(user)   # SEC-STAGE1 S2: a reset ends every existing session (e.g. a stolen token)
         c.execute("UPDATE config SET value=? WHERE key='users'", (json.dumps(users),))
     write_audit(team, "password:reset_complete", uname)
     return {"ok": True, "team": team, "username": uname}
@@ -4590,6 +4607,7 @@ def force_change_password(body: dict = Body(...), auth: dict = Depends(require_a
         raise HTTPException(404, "User not found")
     user["password"] = hash_password(new_password)
     user["mustChangePassword"] = False
+    _bump_token_gen(user)   # SEC-STAGE1 S2: other sessions end; the token below carries the new generation
     with db(team) as c:
         c.execute("UPDATE config SET value=? WHERE key='users'", (json.dumps(users),))
     write_audit(team, "password:change", username, changes={"forced": True})
@@ -4605,8 +4623,8 @@ def export_team(auth: dict = Depends(require_role("admin"))):
     JSON file. Unlike the client-side export (in-memory only), this includes comments,
     activities, audit log, capacity overrides, planning sessions, watchers,
     notifications, key counters, and recent views. Downloadable / restorable.
-    NOTE: config.users includes password hashes (needed for a faithful restore) -
-    the file is sensitive; it's admin-gated. Read-only; never mutates."""
+    NOTE: config.users includes password hashes ONLY when the primary admin exports
+    (SEC-STAGE1 S3) - the file is sensitive; it's admin-gated. Read-only; never mutates."""
     team = auth["team"]
     def _rows(c, q):
         return [dict(r) for r in c.execute(q).fetchall()]
@@ -4638,6 +4656,17 @@ def export_team(auth: dict = Depends(require_role("admin"))):
             "key_counters":       _rows(c, "SELECT * FROM key_counters"),
             "recent_views":       _rows(c, "SELECT * FROM recent_views"),
         }
+    # SEC-STAGE1 S3: only the primary admin's export carries password hashes. Any other admin gets the
+    # users without them (an offline-crackable copy of everyone's hash, incl. the primary admin's, was one
+    # export away). Restoring such a file keeps each existing user's current password (_guard_users_write).
+    _users = data["config"].get("users")
+    if isinstance(_users, list):
+        _me = next((u for u in _users if isinstance(u, dict) and u.get("username") == auth["username"]), {})
+        if not _me.get("builtin"):
+            for _u in _users:
+                if isinstance(_u, dict):
+                    _u.pop("password", None)
+            data["_meta"]["passwordsOmitted"] = True
     fname = f"{team}-backup-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}.json"
     write_audit(team, "export", _audit_actor("", auth))
     return JSONResponse(data, headers={"Content-Disposition": f'attachment; filename="{fname}"'})
@@ -4861,33 +4890,6 @@ def seed_reasons(auth: dict = Depends(require_role("admin"))):
                 (key, json.dumps(val))
             )
     return {"ok": True, "changeReasons": DEFAULT_CHANGE_REASONS, "deferReasons": DEFAULT_DEFER_REASONS}
-
-@app.post("/api/admin/reset-password")
-def reset_admin_password(body: dict = Body(...)):
-    """Reset admin password to frazil123 using a server-side secret key.
-    Used when a new team was provisioned with a random password.
-    Requires the RESET_SECRET env var to be set on the server."""
-    secret = os.environ.get("RESET_SECRET", "")
-    if not secret or body.get("secret") != secret:
-        raise HTTPException(403, "Invalid reset secret")
-    team = re.sub(r"[^a-z0-9]", "", (body.get("team") or "").lower())
-    if not team or not valid_team(team):
-        raise HTTPException(404, f"Team not found: {team}")
-    new_pw = body.get("password", "frazil123")
-    with db(team) as c:
-        row = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
-    if not row:
-        raise HTTPException(404, "No users found for team")
-    users = json.loads(row["value"])
-    admin = next((u for u in users if u.get("role") == "admin"), None)
-    if not admin:
-        raise HTTPException(404, "No admin user found for team")
-    admin["password"] = hash_password(new_pw)
-    admin["mustChangePassword"] = True
-    with db(team) as c:
-        c.execute("UPDATE config SET value=? WHERE key='users'", (json.dumps(users),))
-    write_audit(team, "password:reset", "system", changes={"admin": admin["username"]})
-    return {"ok": True, "team": team, "username": admin["username"], "note": "Password reset to frazil123, mustChangePassword=True"}
 
 # ── SYS-STATUS-1: admin System-status page (backup coverage first) ────────────
 # Read-only box observability. THE rule (SYS-STATUS-1 Part 0): show ONLY what the app process can
@@ -6197,6 +6199,8 @@ def create_project(body: dict, auth: dict = Depends(require_role("admin", "edito
     _pending_atts = body.pop("pendingAttachments", None)
     _pending_links = body.pop("pendingLinks", None)   # PRECREATE-LINKS-1: consumed + validated post-insert, never blob-seeded (extLinks stays server-owned/stripped above)
     with db(team) as c:
+        if body.get("jiraTickets"):
+            _jira_check_added_links(team, c, [], body["jiraTickets"])   # SEC-STAGE1 S5: mapped projects only
         if "assignee" in body:
             body["assignee"] = _resolve_assignee(c, body.get("assignee"))   # display name -> username (import/API safety)
         _bucket_item_owner(c, body)   # owner bucketing: fill a blank owner from the assignee's pod
@@ -6350,6 +6354,8 @@ def update_project(pid: int, body: dict, background: BackgroundTasks = None,
                 "currentUpdatedTs": row["updated_ts"],
                 "current": current,
             })
+        if "jiraTickets" in body:   # SEC-STAGE1 S5: a newly linked key must be in a mapped Jira project
+            _jira_check_added_links(team, c, old.get("jiraTickets"), body["jiraTickets"])
 
         # POLISH-2: an item in a reserved terminal status (Transferred/Duplicate) is status-locked -
         # only the dedicated flows move it. Refuse a picker/inline/modal status CHANGE (other field
@@ -7123,92 +7129,149 @@ VALID_KEYS = {"developers","statuses","delayReasons","products","users","types",
               # unselected type (Option B). Admin-editable beside the project mapping; "" = inert.
               "jiraSprintBoardId"}
 
+def _guard_users_write(team: str, body, caller: str):
+    """H3 + SEC-STAGE1 S3: the server-side rules for ANY write of the whole `users` array (the generic
+    config PUT and the JSON import). Mutates `body` in place (server-owned fields restored, passwords
+    hashed, primary-admin / other-admin protections applied) and raises HTTPException on a refused
+    change. Returns (usernames whose password changed - their sessions were ended, {old: new} renames)."""
+    if not isinstance(body, list):
+        raise HTTPException(422, "users must be a list")
+    pw_changed = []
+    renamed = {}
+    body_names = {u.get("username", "") for u in body if isinstance(u, dict)}
+    with db(team) as c:
+        row = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
+    existing = {u["username"]: u for u in json.loads(row["value"])} if row else {}
+    # H3: the generic config route must NOT be a way around the primary-admin
+    # protection enforced in admin_change_user_password. Without these guards a
+    # regular admin could rewrite this array to set the primary admin's password,
+    # grant themselves `builtin:true`, or delete the primary admin outright.
+    caller_is_primary = bool(existing.get(caller, {}).get("builtin"))
+    used_colors = {u.get("avatarColor") for u in existing.values() if u.get("avatarColor")}   # Stage 6a
+    seen_emails = {}
+    for u in body:
+        if not isinstance(u, dict):
+            raise HTTPException(422, "Each user must be an object")
+        uname = u.get("username","")
+        prev = existing.get(uname)
+        prev_name = uname
+        # USER-RENAME-1: the Users form marks a renamed record with `_renamedFrom` (transient, never stored),
+        # so the person keeps their password, Microsoft link, session generation and protections. Without it
+        # the new name read as a brand-new user (no password) and the old name as a deletion.
+        old = u.pop("_renamedFrom", None)
+        if prev is None and isinstance(old, str) and old in existing and old not in body_names and old not in renamed:
+            prev, prev_name = existing[old], old
+            if prev.get("builtin"):
+                raise HTTPException(403, "The primary admin account cannot be renamed")
+            if not caller_is_primary and prev.get("role") == "admin" and old != caller:
+                raise HTTPException(403, "Only the primary admin can rename another admin")
+            renamed[old] = uname
+        # The `builtin` (primary-admin) flag is server-owned and immutable via this
+        # route: inherit it from the stored record, default False for new users.
+        # (Blocks self-promotion to primary and clearing the primary's flag.)
+        u["builtin"] = bool(prev.get("builtin")) if prev else False
+        # SSO-COMPANY-1: the Microsoft link is server-owned - only a Microsoft sign-in sets it. Kept from the
+        # stored record, never taken from the client (so an admin save can neither wipe nor forge it).
+        # SSO-UNLINK-1: ssoOff (an admin switched them back to a password) and tokenGen (SESSION-SLIDE-1 "sign
+        # out everywhere") are server-owned too - the form never carries tokenGen, so an admin save used to
+        # reset it to 0 and bring signed-out sessions back.
+        for _k in ("entraOid", "entraLinkedAt", "ssoAt", "ssoInvitedAt", "ssoOff", "tokenGen"):
+            if prev and prev.get(_k):
+                u[_k] = prev[_k]
+            else:
+                u.pop(_k, None)
+        u.pop("microsoft", None); u.pop("pending", None); u.pop("msInvited", None)   # read-only flags /api/all adds; never stored            # avatarInitials/avatarColor are user-owned (set via /api/users/self/avatar).
+        # The admin user form doesn't include them, so inherit here or an admin save
+        # would wipe a user's chosen monogram/color.
+        if prev and "avatarInitials" not in u and prev.get("avatarInitials"):
+            u["avatarInitials"] = prev["avatarInitials"]
+        if prev and "avatarColor" not in u and prev.get("avatarColor"):
+            u["avatarColor"] = prev["avatarColor"]
+        # SHELL-IA-1 Stage 3: topbarViews is a per-user flag the standard user form doesn't carry -
+        # inherit any EXPLICIT prior value so an unrelated admin edit doesn't silently wipe it. Since
+        # the default is now ON (opt-out), the value that must survive is an explicit false (opt-out),
+        # so inherit whenever prev carries the key at all - not only when it is truthy.
+        if prev and "topbarViews" not in u and "topbarViews" in prev:
+            u["topbarViews"] = prev["topbarViews"]
+        if not u.get("avatarColor"):   # Stage 6a: seed a distinct color for new/colorless users
+            _col = _pick_avatar_color(used_colors, uname); u["avatarColor"] = _col; used_colors.add(_col)
+        pw = u.get("password","")
+        if not pw:
+            if prev and prev.get("password"):
+                u["password"] = prev["password"]
+        elif not is_hashed(pw):
+            u["password"] = hash_password(pw)
+        # Primary-admin protection (mirrors admin_change_user_password): a
+        # non-primary caller may not alter the primary admin's credentials/role/
+        # revocation/email, nor change any OTHER admin's password, email or role.
+        # SEC-STAGE1 S3: email is a credential here - Forgot password mails the reset link to it and a
+        # Microsoft sign-in links an account by it - so changing it was a takeover path. Demote-then-reset
+        # (demote an admin in one save, then set their password as a non-admin in the next) is closed by
+        # refusing the role change.
+        if not caller_is_primary and prev and prev_name != caller:
+            if prev.get("builtin"):
+                u["password"] = prev.get("password")
+                u["role"] = prev.get("role", "admin")
+                u["email"] = prev.get("email", "")
+                if prev.get("revokedAt"):
+                    u["revokedAt"] = prev["revokedAt"]
+                else:
+                    u.pop("revokedAt", None)
+            elif prev.get("role") == "admin":
+                if u.get("password") != prev.get("password"):
+                    raise HTTPException(403, "Only the primary admin can change another admin's password")
+                if u.get("role") != "admin":
+                    raise HTTPException(403, "Only the primary admin can change another admin's role")
+                if (u.get("email") or "").strip().lower() != (prev.get("email") or "").strip().lower():
+                    raise HTTPException(403, "Only the primary admin can change another admin's email")
+        # SEC-STAGE1 S2: a changed password ends that user's existing sessions.
+        if prev and u.get("password") and u.get("password") != prev.get("password"):
+            _bump_token_gen(u)
+            pw_changed.append(uname)
+        # Normalize + validate email; emails must be unique per team because
+        # users can log in by email.
+        email = (u.get("email") or "").strip()
+        u["email"] = email
+        if email:
+            if "@" not in email or " " in email:
+                raise HTTPException(422, f"Invalid email address: '{email}'")
+            key_l = email.lower()
+            if key_l in seen_emails:
+                raise HTTPException(422, f"Duplicate email '{email}' - emails must be unique per team")
+            seen_emails[key_l] = uname
+    # A non-primary admin cannot remove the primary admin, or another admin, by omitting them. (Removing an
+    # admin and adding them back under the same name in a later save was a way round the email/password
+    # rules above.)
+    if not caller_is_primary:
+        for un, ex in existing.items():
+            if un in body_names or un in renamed:
+                continue
+            if ex.get("builtin"):
+                raise HTTPException(403, "The primary admin account cannot be removed")
+            if ex.get("role") == "admin" and un != caller:
+                raise HTTPException(403, "Only the primary admin can remove another admin")
+    return pw_changed, renamed
+
+
 @app.put("/api/config/{key}")
-def set_config(key: str, body = Body(...), username: str = "",
+def set_config(key: str, response: Response, body = Body(...), username: str = "",
                auth: dict = Depends(require_role("admin"))):
     team = auth["team"]
     username = _audit_actor(username, auth)
     if key not in VALID_KEYS:
         raise HTTPException(400, f"Unknown key: {key}")
     if key == "users":
-        with db(team) as c:
-            row = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
-        existing = {u["username"]: u for u in json.loads(row["value"])} if row else {}
-        # H3: the generic config route must NOT be a way around the primary-admin
-        # protection enforced in admin_change_user_password. Without these guards a
-        # regular admin could rewrite this array to set the primary admin's password,
-        # grant themselves `builtin:true`, or delete the primary admin outright.
-        caller = auth["username"]
-        caller_is_primary = bool(existing.get(caller, {}).get("builtin"))
-        used_colors = {u.get("avatarColor") for u in existing.values() if u.get("avatarColor")}   # Stage 6a
-        seen_emails = {}
-        for u in body:
-            uname = u.get("username","")
-            prev = existing.get(uname)
-            # The `builtin` (primary-admin) flag is server-owned and immutable via this
-            # route: inherit it from the stored record, default False for new users.
-            # (Blocks self-promotion to primary and clearing the primary's flag.)
-            u["builtin"] = bool(prev.get("builtin")) if prev else False
-            # SSO-COMPANY-1: the Microsoft link is server-owned - only a Microsoft sign-in sets it. Kept from the
-            # stored record, never taken from the client (so an admin save can neither wipe nor forge it).
-            # SSO-UNLINK-1: ssoOff (an admin switched them back to a password) and tokenGen (SESSION-SLIDE-1 "sign
-            # out everywhere") are server-owned too - the form never carries tokenGen, so an admin save used to
-            # reset it to 0 and bring signed-out sessions back.
-            for _k in ("entraOid", "entraLinkedAt", "ssoAt", "ssoInvitedAt", "ssoOff", "tokenGen"):
-                if prev and prev.get(_k):
-                    u[_k] = prev[_k]
-                else:
-                    u.pop(_k, None)
-            u.pop("microsoft", None); u.pop("pending", None); u.pop("msInvited", None)   # read-only flags /api/all adds; never stored            # avatarInitials/avatarColor are user-owned (set via /api/users/self/avatar).
-            # The admin user form doesn't include them, so inherit here or an admin save
-            # would wipe a user's chosen monogram/color.
-            if prev and "avatarInitials" not in u and prev.get("avatarInitials"):
-                u["avatarInitials"] = prev["avatarInitials"]
-            if prev and "avatarColor" not in u and prev.get("avatarColor"):
-                u["avatarColor"] = prev["avatarColor"]
-            # SHELL-IA-1 Stage 3: topbarViews is a per-user flag the standard user form doesn't carry -
-            # inherit any EXPLICIT prior value so an unrelated admin edit doesn't silently wipe it. Since
-            # the default is now ON (opt-out), the value that must survive is an explicit false (opt-out),
-            # so inherit whenever prev carries the key at all - not only when it is truthy.
-            if prev and "topbarViews" not in u and "topbarViews" in prev:
-                u["topbarViews"] = prev["topbarViews"]
-            if not u.get("avatarColor"):   # Stage 6a: seed a distinct color for new/colorless users
-                _col = _pick_avatar_color(used_colors, uname); u["avatarColor"] = _col; used_colors.add(_col)
-            pw = u.get("password","")
-            if not pw:
-                if prev and prev.get("password"):
-                    u["password"] = prev["password"]
-            elif not is_hashed(pw):
-                u["password"] = hash_password(pw)
-            # Primary-admin protection (mirrors admin_change_user_password): a
-            # non-primary caller may not alter the primary admin's credentials/role/
-            # revocation, nor change any OTHER admin's password.
-            if not caller_is_primary and prev and uname != caller:
-                if prev.get("builtin"):
-                    u["password"] = prev.get("password")
-                    u["role"] = prev.get("role", "admin")
-                    if prev.get("revokedAt"):
-                        u["revokedAt"] = prev["revokedAt"]
-                    else:
-                        u.pop("revokedAt", None)
-                elif prev.get("role") == "admin" and u.get("password") != prev.get("password"):
-                    raise HTTPException(403, "Only the primary admin can change another admin's password")
-            # Normalize + validate email; emails must be unique per team because
-            # users can log in by email.
-            email = (u.get("email") or "").strip()
-            u["email"] = email
-            if email:
-                if "@" not in email or " " in email:
-                    raise HTTPException(422, f"Invalid email address: '{email}'")
-                key_l = email.lower()
-                if key_l in seen_emails:
-                    raise HTTPException(422, f"Duplicate email '{email}' - emails must be unique per team")
-                seen_emails[key_l] = uname
-        # A non-primary admin cannot remove the primary admin by omitting them.
-        if not caller_is_primary:
-            primary = next((un for un, u in existing.items() if u.get("builtin")), None)
-            if primary and primary not in {u.get("username", "") for u in body}:
-                raise HTTPException(403, "The primary admin account cannot be removed")
+        pw_changed, renamed = _guard_users_write(team, body, auth["username"])
+        for _old, _new in renamed.items():
+            write_audit(team, "user:rename", username, changes={"from": _old, "to": _new})
+        me_name = renamed.get(auth["username"], auth["username"])
+        if me_name in pw_changed or auth["username"] in renamed:
+            # The caller changed their OWN password and/or renamed themselves in the Users list: keep this
+            # session alive with a token for their current name + generation (adopted by
+            # API._adoptRenewal); the rest of their sessions end.
+            me = next((u for u in body if u.get("username") == me_name), {})
+            response.headers["X-Renew-Token"] = create_token(team, me_name, me.get("role", auth["role"]),
+                                                             int(me.get("tokenGen") or 0))
     # Team Admin lockout guard, SERVER-AUTHORITATIVE (was UI-only at 5.8.0, which a direct
     # PUT enabledViews ["admin"] slipped past, disabling every view). enabledViews is an allowlist
     # of toggleable views; My Home and Admin are always available regardless, so we inject them
@@ -10090,6 +10153,13 @@ def my_recent(auth: dict = Depends(require_auth)):
 def bulk_import(body: dict = Body(...), auth: dict = Depends(require_role("admin"))):
     team = auth["team"]
     username = _audit_actor(body.pop("_username", None), auth)
+    # SEC-STAGE1 S3: an imported `users` array goes through the SAME rules as the Users admin save
+    # (builtin flag, primary-admin + other-admin protections, server-owned SSO/session fields, hashing,
+    # email checks). It used to be written verbatim, so any admin could export, edit the primary admin's
+    # hash or grant themselves `builtin`, and re-import. Runs BEFORE anything is deleted, so a refused
+    # users list leaves the Organization untouched.
+    if body.get("users"):
+        _guard_users_write(team, body["users"], auth["username"])
     # Resolve display-name assignees against the users being IMPORTED (they are written to config
     # only after this loop), falling back to the team's current users when the import omits them.
     _import_users = body.get("users") if isinstance(body.get("users"), list) else None
@@ -10126,12 +10196,7 @@ def bulk_import(body: dict = Body(...), auth: dict = Depends(require_role("admin
             _insert_project(c, p)
     for key in VALID_KEYS:
         if key in body and body[key]:
-            val = body[key]
-            if key == "users":
-                for u in val:
-                    pw = u.get("password","")
-                    if pw and not is_hashed(pw):
-                        u["password"] = hash_password(pw)
+            val = body[key]   # `users` was already checked + hashed by _guard_users_write above
             with db(team) as c:
                 c.execute("INSERT INTO config(key,value) VALUES(?,?) "
                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -10168,7 +10233,9 @@ def audit_page(request: FRequest, team: str = "development", search: str = "",  
     if not session_token:
         return RedirectResponse(url=f"/?team={team}&next=audit", status_code=302)
     try:
-        auth = decode_token(session_token)
+        # SEC-STAGE1 S1: the same checks as every API call (revocation, sign-out-everywhere, deleted
+        # user, CURRENT role) - a bare decode_token trusted the role baked into the cookie's token.
+        auth = require_auth(authorization=f"Bearer {session_token}", x_team=team, response=None)
         # Token must belong to the requested team, and user must be admin
         if auth["team"] != team:
             return RedirectResponse(url=f"/?team={team}&next=audit", status_code=302)
@@ -10353,6 +10420,107 @@ tr:hover td{{background:#fafafe}}
 </body></html>"""
 
 # ── Jira ──────────────────────────────────────────────────────────────────────
+# SEC-STAGE1 S5: one Jira service account serves EVERY Organization, so the proxy routes below must
+# (1) accept only real issue keys - keys are joined into JQL and put into Jira URL paths - and
+# (2) only touch issues that belong to the calling Organization: an issue in one of its mapped Jira
+# projects (jiraProjectMapping values), or one linked to one of its items. Before this, any signed-in
+# user of any Organization could read issues across the whole Jira site (JQL injection through
+# /api/jira/tickets), and editors/admins could edit, transition, comment on or delete any issue.
+_JIRA_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*-[1-9][0-9]*$")
+
+def _jira_key(key) -> str:
+    """Normalise (trim, upper-case) and validate a Jira issue key; 400 on anything but PROJ-123."""
+    k = str(key or "").strip().upper()
+    if not _JIRA_KEY_RE.match(k):
+        raise HTTPException(400, f"Not a Jira issue key: {str(key)[:40]!r}")
+    return k
+
+def _jira_mapped_projects(team: str, c=None):
+    """The Organization's mapped Jira project keys (jiraProjectMapping values), or None when Jira is
+    switched off for it. Pass `c` to read on an open connection."""
+    if c is None:
+        with db(team) as c2:
+            return _jira_mapped_projects(team, c2)
+    row = c.execute("SELECT value FROM config WHERE key='jiraEnabled'").fetchone()
+    try:
+        if row and json.loads(row["value"]) is False:
+            return None
+    except Exception:
+        pass
+    prow = c.execute("SELECT value FROM config WHERE key='jiraProjectMapping'").fetchone()
+    try:
+        pmap = json.loads(prow["value"]) if prow else {}
+    except Exception:
+        pmap = {}
+    return {str(v).strip().upper() for v in (pmap.values() if isinstance(pmap, dict) else []) if v}
+
+def _jira_unmapped(keys, mapped) -> list:
+    """The keys (as given) that are not a well-formed key in one of the `mapped` projects."""
+    out = []
+    for t in keys or []:
+        k = str(t or "").strip().upper()
+        if not _JIRA_KEY_RE.match(k) or k.split("-", 1)[0] not in (mapped or set()):
+            out.append(str(t))
+    return out
+
+def _jira_mapped_key(team: str, key) -> str:
+    """SEC-STAGE1 S5 (J.R. 2026-12-15: mapped projects only): a NEW link to a Jira issue must be in one of
+    the Organization's mapped Jira projects. Linking is what puts an issue in scope for the proxy routes,
+    so without this any editor could link an issue from any project and then read or edit it."""
+    k = _jira_key(key)
+    if _jira_unmapped([k], _jira_mapped_projects(team)):
+        raise HTTPException(403, f"{k} is not in one of this Organization's mapped Jira projects")
+    return k
+
+def _jira_check_added_links(team: str, c, before, after):
+    """S5: the keys an item save ADDS to jiraTickets must be in the Organization's mapped Jira projects.
+    Keys already on the item (older links) are kept as they are."""
+    if not isinstance(after, list):
+        return
+    had = {str(t or "").strip().upper() for t in (before or [])}
+    added = [t for t in after if str(t or "").strip().upper() not in had]
+    if not added:
+        return
+    bad = _jira_unmapped(added, _jira_mapped_projects(team, c))
+    if bad:
+        raise HTTPException(403, f"{', '.join(bad[:5])} {'is' if len(bad) == 1 else 'are'} not in one of "
+                                 "this Organization's mapped Jira projects")
+
+def _jira_keys_in_scope(team: str, keys) -> set:
+    """The subset of (already validated) issue keys the Organization may use: Jira is not switched off
+    for it, and each key's project is one of its mapped Jira projects or one of its items links the key."""
+    keys = list(dict.fromkeys(keys))
+    if not keys:
+        return set()
+    with db(team) as c:
+        mapped = _jira_mapped_projects(team, c)
+        if mapped is None:
+            return set()
+        ok = {k for k in keys if k.split("-", 1)[0] in mapped}
+        rest = [k for k in keys if k not in ok]
+        if rest:
+            # Linked to one of the Organization's items (one pass; LIKE skips items with no Jira links).
+            linked = set()
+            for r in c.execute("SELECT data FROM projects WHERE data LIKE '%\"jiraTickets\"%'").fetchall():
+                try:
+                    tix = json.loads(r["data"]).get("jiraTickets") or []
+                except Exception:
+                    continue
+                if isinstance(tix, list):
+                    linked.update(str(t).strip().upper() for t in tix)
+            ok.update(k for k in rest if k in linked)
+    return ok
+
+def _jira_key_in_scope(team: str, key: str) -> bool:
+    return key in _jira_keys_in_scope(team, [key])
+
+def _jira_scoped_key(team: str, key) -> str:
+    """Validate `key` and refuse (403) an issue outside the Organization's Jira projects and items."""
+    k = _jira_key(key)
+    if not _jira_key_in_scope(team, k):
+        raise HTTPException(403, f"{k} is not in this Organization's Jira projects or linked to one of its items")
+    return k
+
 @app.get("/api/jira/status")
 def jira_status(auth: dict = Depends(require_auth)):
     team = auth["team"]
@@ -10366,8 +10534,14 @@ def get_jira_tickets(body: dict = Body(...), auth: dict = Depends(require_auth))
     if not jira_configured():
         raise HTTPException(503, "Jira not configured")
     tickets = body.get("tickets", [])
-    if not tickets: return {}
-    jql = "issueKey in (" + ",".join(tickets[:50]) + ")"
+    if not isinstance(tickets, list): raise HTTPException(400, "tickets must be a list")
+    # SEC-STAGE1 S5: only well-formed keys the Organization may use; anything else is left out of the
+    # result (never joined into the JQL). Was: raw strings string-joined into JQL.
+    wanted = [k for k in (str(t or "").strip().upper() for t in tickets[:50]) if _JIRA_KEY_RE.match(k)]
+    allowed = _jira_keys_in_scope(auth["team"], wanted)
+    keys = [k for k in dict.fromkeys(wanted) if k in allowed]
+    if not keys: return {}
+    jql = "issueKey in (" + ",".join(keys) + ")"
     req = Request(f"{JIRA_BASE}/rest/api/3/search/jql",
         data=json.dumps({"jql":jql,"fields":["summary","status"],"maxResults":50}).encode(),
         headers={"Authorization":_jira_auth_header(),"Accept":"application/json","Content-Type":"application/json"},
@@ -11728,6 +11902,7 @@ def test_jira_connection(auth: dict = Depends(require_role("admin"))):
 @app.get("/api/jira/issue/{key}")
 def get_jira_issue(key: str, auth: dict = Depends(require_auth)):
     """Fetch full Jira issue details for Item Page display."""
+    key = _jira_scoped_key(auth["team"], key)   # SEC-STAGE1 S5
     # PHASE B: a Contributor may only read a Jira key that is linked to an item in their
     # read set - otherwise the roadmap's Jira proxy would let them enumerate any ticket.
     if auth.get("role") == "contributor":
@@ -11897,6 +12072,10 @@ def create_jira_issue(body: dict = Body(...),
     username     = body.get("username","")
 
     if not project_key: raise HTTPException(400, "project_key required")
+    # SEC-STAGE1 S5: only in one of the Org's mapped Jira projects (the new key is linked to the item).
+    project_key = str(project_key).strip().upper()
+    if project_key not in (_jira_mapped_projects(team) or set()):
+        raise HTTPException(403, f"{project_key} is not one of this Organization's mapped Jira projects")
 
     # JIRA-REPORTER-1: who the issue is for. The launcher is the signed-in user (never the body's
     # username, which a client could set). The requester is the item's own reporter - a portal email,
@@ -12116,6 +12295,7 @@ def link_jira_issue(body: dict = Body(...),
     item_name= body.get("item_name","")
     username = _audit_actor(body.get("username"), auth)
     if not ticket: raise HTTPException(400, "ticket required")
+    ticket = _jira_mapped_key(team, ticket)   # SEC-STAGE1 S5: a real key, in one of the Org's mapped Jira projects
 
     # Duplicate check - scan all items
     existing_map = _get_all_jira_tickets(team)
@@ -12170,6 +12350,7 @@ def add_jira_comment(key: str, body: dict = Body(...),
                      auth: dict = Depends(require_role("admin", "editor"))):
     """Add a roadmap-originated comment to a Jira issue."""
     if not jira_configured(): raise HTTPException(503, "Jira not configured")
+    key = _jira_scoped_key(auth["team"], key)   # SEC-STAGE1 S5
     text = body.get("text","")
     if not text: raise HTTPException(400, "text required")
     payload = {"body": {"type":"doc","version":1,"content":[
@@ -12270,6 +12451,7 @@ def update_jira_issue(key: str, body: dict = Body(...),
                       auth: dict = Depends(require_role("admin", "editor"))):
     """Update fields on a Jira issue (description, summary, etc.)."""
     if not jira_configured(): raise HTTPException(503, "Jira not configured")
+    key = _jira_scoped_key(auth["team"], key)   # SEC-STAGE1 S5
     fields = body.get("fields", {})
     if not fields: raise HTTPException(400, "fields required")
     # Stage 1 (replace-intent capture): flowReplace is a SIBLING of `fields` in the body - it is
@@ -12285,7 +12467,9 @@ def update_jira_issue(key: str, body: dict = Body(...),
 def delete_jira_issue(key: str, auth: dict = Depends(require_role("admin"))):
     """Delete a Jira issue. Use with care - permanent."""
     if not jira_configured(): raise HTTPException(503, "Jira not configured")
+    key = _jira_scoped_key(auth["team"], key)   # SEC-STAGE1 S5
     _jira_req("DELETE", f"/rest/api/3/issue/{key}")
+    write_audit(auth["team"], "jira:delete-issue", auth["username"], changes={"ticket": key})
     return {"ok": True}
 
 # ── Transition Jira issue status ──────────────────────────────────────────────
@@ -12294,6 +12478,7 @@ def transition_jira_issue(key: str, body: dict = Body(...),
                           auth: dict = Depends(require_role("admin", "editor"))):
     """Transition a Jira issue to a new status via the transitions API."""
     if not jira_configured(): raise HTTPException(503, "Jira not configured")
+    key = _jira_scoped_key(auth["team"], key)   # SEC-STAGE1 S5
     target_status = body.get("status","")
     if not target_status: raise HTTPException(400, "status required")
 
@@ -14647,25 +14832,6 @@ def jira_sync_sprint_membership(auth: dict = Depends(require_role("admin"))):
     """JIRA-SPRINT-1 Stage 3: set item sprintId from membership in a mirrored non-closed sprint. Admin
     only. Writes the 566 pushed items too (the stated exception, counted + audited)."""
     return _sync_sprint_membership(auth["team"], auth["username"])
-
-@app.post("/api/jira/search-raw")
-def jira_search_raw(body: dict = Body(...), auth: dict = Depends(require_role("admin"))):
-    """Debug: run a raw JQL search against Jira and return the full response."""
-    from urllib.parse import quote
-    jql     = body.get("jql", "")
-    fields  = body.get("fields", "summary,status,issuetype,parent")
-    max_res = body.get("maxResults", 20)
-    if not jql:
-        raise HTTPException(400, "jql required")
-    jql_enc = quote(jql)
-    result  = _jira_req("GET", f"/rest/api/3/search/jql?jql={jql_enc}&fields={fields}&maxResults={max_res}")
-    return result
-
-@app.get("/api/jira/children/{key}")
-def get_jira_children_debug(key: str, auth: dict = Depends(require_role("admin"))):
-    """Debug: test _get_jira_children for a given Jira key."""
-    children = _get_jira_children(key)
-    return {"key": key, "count": len(children), "children": children}
 
 @app.post("/api/projects/{pid}/sync-children")
 def sync_children_from_jira(pid: int, body: dict = Body({}), auth: dict = Depends(require_role("admin", "editor"))):

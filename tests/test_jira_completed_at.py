@@ -6,6 +6,9 @@ off the Gantt (GANTT-DECLUTTER-1 dates "finished" by releaseDate, else completed
 transition, never on a reserved status. Jira mocked."""
 import json
 import server
+import pytest
+
+pytestmark = pytest.mark.usefixtures("jira_mapped")   # SEC-STAGE1 S5: links must be in a mapped Jira project
 
 STATUSES = ["New", "In Progress", "Released", "Done"]
 CTX = {"status_eff": {"In Prod": "Released", "QA": "In Progress", "Closed": "Done"},

@@ -28,9 +28,9 @@ Custom HMAC-signed tokens. Not JWT.
 
 - `TOKEN_SECRET` (env var, auto-generated random hex if absent) signs each token.
 - Token shape: `base64url(team:username:role:expiry:sig)` - a SINGLE base64 blob of the colon-delimited payload `team:username:role:expiry` with the truncated HMAC-SHA256 signature appended as the last colon field (NOT `username|team|role` and NOT two base64 parts joined by a dot; ATTACH-URL-1 corrected this).
-- `require_auth` dependency parses `Authorization: Bearer <token>`, verifies signature, checks expiry, returns `{username, team, role}`.
+- `require_auth` dependency parses `Authorization: Bearer <token>`, verifies signature, checks expiry, then reads the user's CURRENT record once (`_auth_user_record`): a deleted user gets 401, a revoked user 401, a stale `tokenGen` 401, and the **stored role** wins over the role in the token (SEC-STAGE1). Returns `{username, team, role}`. A lookup error fails open (token role, no generation check).
 - `require_role("admin")` / `require_role("admin", "editor")` wraps `require_auth` and adds the role check.
-- Token lifetime: 24h ABSOLUTE (`_TOKEN_EXPIRY = 86400`), stamped at mint, never extended (no idle timeout, no renewal). The client does NOT pre-check expiry (it never decodes the token) - handling is REACTIVE: a server 401 is what triggers `API._check` to clear the session and re-show the login wall. (ATTACH-URL-1 corrected an earlier claim that the client checks expiry before sending.)
+- Token lifetime: 7 days (`_TOKEN_EXPIRY = 604800`) with sliding renewal (SESSION-SLIDE-1): past half-life `require_auth` returns a fresh token (current role + generation) in `X-Renew-Token`, which `API._adoptRenewal` stores. Every password write bumps the user's `tokenGen`, ending their other sessions (SEC-STAGE1). The client does NOT pre-check expiry (it never decodes the token) - handling is REACTIVE: a server 401 is what triggers `API._check` to clear the session and re-show the login wall.
 
 **Roles:**
 
@@ -53,7 +53,7 @@ Custom HMAC-signed tokens. Not JWT.
 - **Reads are UNSCOPED in Phase A:** a Contributor sees every item (`/api/all`, `/api/items`) and edits only their in-scope slice. **Phase B** will scope reads - required before onboarding truly external/untrusted users.
 - **Authorization side effect for admins:** the `statuses` list *order* drives the Contributor forward-only ranking (as it already drives Jira sync). Reordering statuses in Admin → Statuses changes which transitions a Contributor may make. Marking a status **Off-Flow** exempts it from that ranking in both directions.
 
-**Password storage:** salted SHA-256 hashes. Legacy plaintext passwords are auto-upgraded on next successful login (`_migrate_passwords`).
+**Password storage:** bcrypt (cost 12; PBKDF2-HMAC fallback when bcrypt is not installed). Legacy plaintext passwords are auto-upgraded on next successful login (`_migrate_passwords`).
 
 **Forced password change:** new accounts and reset accounts get `mustChangePassword: true`. The frontend blocks all UI behind a Force Change Password modal until satisfied.
 
@@ -244,7 +244,6 @@ Grouped by area. All require `Authorization` + `X-Team` headers unless noted.
 | `POST` | `/api/users/self/password` | auth |
 | `POST` | `/api/users/{username}/password` | admin (primary admin only for other admins) |
 | `POST` | `/api/force-change-password` | auth (when `mustChangePassword: true`) |
-| `POST` | `/api/admin/reset-password` | admin |
 
 ### Data
 | Method | Path | Role |
@@ -307,8 +306,6 @@ Grouped by area. All require `Authorization` + `X-Team` headers unless noted.
 | `POST` | `/api/jira/pull/{pid}` | admin/editor — per-item pull sync |
 | `POST` | `/api/jira/sync-status/{pid}` | admin/editor — per-item push status |
 | `POST` | `/api/jira/pull-all` | admin/editor — bulk pull all items |
-| `POST` | `/api/jira/search-raw` | admin/editor — raw JQL passthrough |
-| `GET` | `/api/jira/children/{key}` | auth |
 
 ### Capacity
 | Method | Path | Role |

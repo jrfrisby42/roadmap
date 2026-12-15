@@ -14,7 +14,8 @@ def _seed(team, tagged=("Support",)):
     users = [{"username": "admin", "role": "admin", "builtin": True},
              {"username": "jacob.smith", "role": "editor", "firstName": "Jake", "lastName": "Smith", "ownerFilter": "Support"},
              {"username": "henry.doan", "role": "editor", "firstName": "Henry", "lastName": "Doan", "ownerFilter": "Wasatch"},
-             {"username": "dan.hill", "role": "admin", "firstName": "Dan", "lastName": "Hill"}]
+             {"username": "dan.hill", "role": "admin", "firstName": "Dan", "lastName": "Hill"},
+             {"username": "editor1", "role": "editor"}, {"username": "viewer1", "role": "viewer"}]   # fixture users (SEC-STAGE1: must exist)
     with server.db(team) as c:
         for k, v in (("users", users), ("developers", ["Wasatch", "Weto", "Support"]),
                      ("statuses", ["New", "In Progress", "Released"]), ("statusIsTerminal", {"Released": True}),

@@ -36,6 +36,40 @@ import server  # noqa: E402  (must come after the env setup above)
 
 atexit.register(lambda: shutil.rmtree(_TMP_TENANTS, ignore_errors=True))
 
+
+# ── SEC-STAGE1 S1: a minted token belongs to a user who exists ─────────────────
+# require_auth reads the token holder's user record on every request: a user who does not exist is
+# signed out and the STORED role wins over the token's. In production a token is only ever minted at
+# sign-in, for a real user. Tests mint tokens directly for ad-hoc names ("editor1", "alice", ...), so this
+# shim adds a missing user to the team (with the minted role) the moment a token is minted for them. A
+# user who already exists is left exactly as stored - so a test minting "admin" with role "editor" still
+# gets the stored admin role, which is the real behaviour.
+import json as _json
+
+_real_create_token = server.create_token
+
+
+def _ensure_token_user(team_slug, username, role):
+    if not os.path.exists(server.team_db_path(team_slug)):
+        return                                     # no such team: nothing to register (cross-team tests)
+    with server.db(team_slug) as c:
+        row = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
+        users = _json.loads(row["value"]) if row else []
+        if any(isinstance(u, dict) and u.get("username") == username for u in users):
+            return
+        users.append({"username": username, "role": role if role in server._VALID_ROLES else "viewer",
+                      "password": ""})
+        c.execute("INSERT INTO config(key,value) VALUES('users',?) "
+                  "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (_json.dumps(users),))
+
+
+def _create_token_for_existing_user(team_slug, username, role, gen=0):
+    _ensure_token_user(team_slug, username, role)
+    return _real_create_token(team_slug, username, role, gen)
+
+
+server.create_token = _create_token_for_existing_user
+
 _team_counter = {"n": 0}
 
 
@@ -43,6 +77,27 @@ _team_counter = {"n": 0}
 def client():
     """A TestClient bound to the FastAPI app (shared across the session)."""
     return TestClient(server.app)
+
+
+# ── SEC-STAGE1 S5: Jira links must be in a mapped Jira project ──────────────────
+# A new Jira link (link-issue, create-issue, an item save adding to jiraTickets) must be in one of the
+# Org's mapped Jira projects. Test files that link made-up keys opt in with
+# `pytestmark = pytest.mark.usefixtures("jira_mapped")`; everything else keeps the strict empty mapping.
+JIRA_TEST_PROJECTS = ("FRAZ", "FRZ", "HS", "PROJ")
+
+
+@pytest.fixture
+def jira_mapped(team):
+    """Map the Jira projects the Jira test files use (FRAZ, FRZ, HS, PROJ) for this test's team."""
+    with server.db(team) as c:
+        row = c.execute("SELECT value FROM config WHERE key='jiraProjectMapping'").fetchone()
+        cur = _json.loads(row["value"]) if row else {}
+        for k in JIRA_TEST_PROJECTS:
+            if k not in cur.values():
+                cur["_test_" + k] = k
+        c.execute("INSERT INTO config(key,value) VALUES('jiraProjectMapping',?) "
+                  "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (_json.dumps(cur),))
+    return team
 
 
 @pytest.fixture

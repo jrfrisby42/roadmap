@@ -3,6 +3,9 @@ holding item by its KEY (not the numeric id), so the client surfaces the real re
 generic concurrency message. (The client-side three-branch _check handling is frontend JS with no
 pytest harness in this repo; verified by trace + live check, per project convention.)"""
 import server
+import pytest
+
+pytestmark = pytest.mark.usefixtures("jira_mapped")   # SEC-STAGE1 S5: links must be in a mapped Jira project
 
 
 def test_link_issue_duplicate_returns_dict_message_with_item_key(client, team, admin_headers, monkeypatch):

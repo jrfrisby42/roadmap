@@ -54,9 +54,11 @@ def test_fail_closed_empty_allowlist(client, team, monkeypatch):
     assert r.status_code == 403
 
 
-def test_non_admin_role_refused(client, team, allow_admin):
+def test_non_admin_role_refused(client, team, monkeypatch):
     # require_role("admin") still gates first: an editor whose name is even on the list is refused.
-    r = client.get("/api/system/status", headers=_hdr(team, "admin", role="editor"))
+    # SEC-STAGE1 S1: the role is the STORED one, so the listed user must really be an editor.
+    monkeypatch.setattr(server, "SYS_STATUS_USERS", frozenset({"ed"}))
+    r = client.get("/api/system/status", headers=_hdr(team, "ed", role="editor"))
     assert r.status_code == 403
 
 

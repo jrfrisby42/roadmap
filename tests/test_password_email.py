@@ -10,7 +10,14 @@ import server
 
 # ── helpers ────────────────────────────────────────────────────────────────
 def _set_users(client, admin_headers, users):
-    return client.put("/api/config/users", json=users, headers=admin_headers)
+    """Save `users`, keeping every existing user the list does not name (SEC-STAGE1: dropping the
+    admin or the fixture users from the list would end their tokens mid-test)."""
+    import json as _j
+    with server.db(admin_headers["X-Team"]) as c:
+        cur = _j.loads(c.execute("SELECT value FROM config WHERE key='users'").fetchone()["value"])
+    named = {u.get("username") for u in users}
+    keep = [{k: v for k, v in u.items() if k != "password"} for u in cur if u.get("username") not in named]
+    return client.put("/api/config/users", json=keep + list(users), headers=admin_headers)
 
 
 def _get_user(team, username):

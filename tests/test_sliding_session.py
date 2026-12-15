@@ -15,8 +15,18 @@ TTL = server._TOKEN_EXPIRY          # 604800 (7 days)
 HALF = TTL // 2
 
 
+def _ensure_user(team, user, role):
+    """SEC-STAGE1 S1: a token's user must exist (a missing user is signed out); add it if absent."""
+    with server.db(team) as c:
+        users = json.loads(c.execute("SELECT value FROM config WHERE key='users'").fetchone()["value"])
+        if not any(u.get("username") == user for u in users):
+            users.append({"username": user, "role": role})
+            c.execute("UPDATE config SET value=? WHERE key='users'", (json.dumps(users),))
+
+
 def _tok(team, user, role, remaining, gen=0):
     """A 5-field token with a controlled remaining lifetime (seconds until expiry)."""
+    _ensure_user(team, user, role)
     expiry = int(time.time()) + remaining
     payload = f"{team}:{user}:{role}:{expiry}:{gen}"
     return base64.urlsafe_b64encode(f"{payload}:{server._sign(payload)}".encode()).decode()
@@ -24,6 +34,7 @@ def _tok(team, user, role, remaining, gen=0):
 
 def _legacy_tok(team, user, role, remaining):
     """A legacy 4-field token (no gen) - what a pre-deploy session presents."""
+    _ensure_user(team, user, role)
     expiry = int(time.time()) + remaining
     payload = f"{team}:{user}:{role}:{expiry}"
     return base64.urlsafe_b64encode(f"{payload}:{server._sign(payload)}".encode()).decode()
@@ -34,7 +45,13 @@ def _hdr(team, token):
 
 
 def _set_users(team, users):
+    """Write `users`, keeping existing users the list does not name (SEC-STAGE1: the fixture users'
+    tokens - editor_headers etc. - stop working if they are dropped from the list)."""
     with server.db(team) as c:
+        row = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
+        cur = json.loads(row["value"]) if row else []
+        named = {u.get("username") for u in users}
+        users = [u for u in cur if u.get("username") not in named] + list(users)
         c.execute("INSERT INTO config(key,value) VALUES('users',?) "
                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(users),))
 

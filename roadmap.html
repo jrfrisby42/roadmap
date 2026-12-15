@@ -4412,6 +4412,16 @@ var _SRH_VIDEO_HOSTS = {'www.youtube.com':1,'youtube.com':1,'www.youtube-nocooki
   'youtube-nocookie.com':1,'player.vimeo.com':1,'www.loom.com':1,'loom.com':1};
 function _srhSafeURL(v){ return /^(?:https?:|mailto:|tel:|#)/i.test(String(v||'').trim()); }
 function _srhVideoHost(src){ try{ var u=new URL(String(src||''), location.href); return u.protocol==='https:' && !!_SRH_VIDEO_HOSTS[u.hostname]; }catch(e){ return false; } }
+// SEC-STAGE1 S4: parse untrusted HTML WITHOUT running it. An element made by `document` loads its
+// <img>/<video>/<svg image> even while detached, so an `onerror` in a stored description fires the
+// moment it is parsed. An element owned by a document with no browsing context never fetches or runs
+// anything. Use this (or a <template>) whenever stored/remote HTML is parsed only to read or rewrite it.
+var _INERT_DOC = document.implementation.createHTMLDocument('');
+function _inertDiv(html){
+  var d = _INERT_DOC.createElement('div');
+  d.innerHTML = html == null ? '' : String(html);
+  return d;
+}
 function sanitizeRichHTML(html){
   var tpl = document.createElement('template');
   tpl.innerHTML = String(html==null ? '' : html);
@@ -8027,6 +8037,22 @@ function removeJiraTicket(i){
   renderJiraList();
 }
 
+// SEC-STAGE1 S5: delete an item's linked Jira issues, one at a time, BEFORE the item itself (the server
+// only lets an Org touch issues in its mapped Jira projects or linked to its items, so once the item is
+// gone an older link to another project would be refused). Returns "KEY (reason)" for each one that failed.
+async function _deleteJiraIssues(keys){
+  const failed = [];
+  for(const t of (keys||[])){
+    try { await API.del('/api/jira/issue/'+encodeURIComponent(t)); }
+    catch(e){ failed.push(t + (e && e.message ? ' ('+e.message+')' : '')); }
+  }
+  return failed;
+}
+function _deleteJiraIssuesMsg(n, failed){
+  if(!failed.length) return `Deleted item and ${n} Jira issue${n!==1?'s':''}`;
+  return `Deleted item. Could not delete Jira issue${failed.length!==1?'s':''}: ${failed.join(', ')}`;
+}
+
 async function fetchJiraStatuses(tickets){
   if(!jiraConfigured || !tickets.length) return;
   try {
@@ -8085,6 +8111,17 @@ async function addJiraTicket(){
     return;
   }
   if(jiraTickets.includes(val)){ inp.value=''; return; }
+  // SEC-STAGE1 S5: a new link must be in one of this Org's mapped Jira projects (Admin > Jira). The server
+  // refuses anything else too; this just says so before the save.
+  if(jiraConfigured){
+    const _pks = Object.values(window._jiraProjectMappingData||{}).filter(Boolean).map(v=>String(v).trim().toUpperCase());
+    const _pk = val.split('-')[0];
+    if(!_pks.includes(_pk)){
+      inp.style.borderColor = 'var(--accent2)';
+      if(errEl){ errEl.textContent = `${_pk} is not one of this Organization's mapped Jira projects` + (_pks.length ? ` (${_pks.join(', ')})` : ''); errEl.style.display=''; }
+      return;
+    }
+  }
   inp.style.borderColor = '';
   if(errEl) errEl.style.display = 'none';
 
@@ -9242,20 +9279,14 @@ document.getElementById('deleteBtn')?.addEventListener('click', async ()=>{
   }
 
   try {
+    // SEC-STAGE1 S5: delete the Jira issues FIRST, while the item still links them (the server only lets
+    // the Org touch issues in its mapped projects or linked to its items).
+    const jiraFailed = deleteJiraTickets ? await _deleteJiraIssues(p.jiraTickets) : [];
     await API.del('/api/projects/' + editingId + '?username=' + encodeURIComponent(getUsername()));
     projects = projects.filter(x=>x.id!==editingId);
     document.getElementById('modalBg').classList.remove('open');
     showSaveBadge(); populateDevSelects(); render();
-
-    // Optionally delete Jira issues
-    if(deleteJiraTickets && p?.jiraTickets?.length){
-      for(const t of p.jiraTickets){
-        API.del('/api/jira/issue/'+t).catch(e => {
-          showToast(`Could not delete Jira issue ${t}: ${e.message}`);
-        });
-      }
-      showToast(`Deleted item and ${p.jiraTickets.length} Jira issue${p.jiraTickets.length!==1?'s':''}`);
-    }
+    if(deleteJiraTickets) showToast(_deleteJiraIssuesMsg(p.jiraTickets.length, jiraFailed), jiraFailed.length ? 'error' : 'success');
   } catch(e){ alert('Delete failed: ' + e.message); }
 });
 
@@ -10501,13 +10532,17 @@ async function saveEditUser(i){
     nameEl.title='Username already taken'; return;
   }
   const oldName = users[i].username;
+  const before = JSON.parse(JSON.stringify(users[i]));   // restored if the server refuses the save
   const isBuiltinUser = users[i].builtin === true;
   const isTargetAdminUser  = (users[i].role || 'viewer') === 'admin';
   const isPrimaryAdminNow  = isAdmin && !!(users.find(u => u.username === getUsername() && u.builtin));
   const canChangePwNow     = (oldName === getUsername()) || (isAdmin && !isTargetAdminUser) || isPrimaryAdminNow;
   // Only update username if not builtin
-  if(!isBuiltinUser && newName) {
+  if(!isBuiltinUser && newName && newName !== oldName) {
     users[i].username = newName;
+    // USER-RENAME-1: tells the server this is the same person (keeps their password, Microsoft link and
+    // session rules); it is never stored.
+    users[i]._renamedFrom = oldName;
   }
   users[i].role        = newRole;
   users[i].ownerFilter = newRole === 'viewer' ? '' : newOwner;   // owner pod: admins + editors can hold one; viewers cannot
@@ -10531,16 +10566,25 @@ async function saveEditUser(i){
       }
     } catch(e){ alert('Password error: ' + (e.message || String(e))); return; }
   }
-  // If admin renamed their own account, update session and re-stamp login time
-  if(oldName === getUsername()){
+  const renamedSelf = oldName === getUsername() && users[i].username !== oldName;
+  try { await saveConfig('users', users); }
+  catch(e){
+    users[i] = before;
+    alert('Could not save user: ' + (e.message || String(e)));
+    renderUserList(); return;
+  }
+  delete users[i]._renamedFrom;
+  // An admin who renamed their own account: the server sent a token for the new name (adopted by
+  // API._adoptRenewal); point the rest of the session at the new name too.
+  if(renamedSelf){
     currentUser = newName;
     try {
       localStorage.setItem('frazil_rm_user', newName);
       localStorage.setItem('frazil_rm_login_ts', String(Date.now()));
+      var tm = localStorage.getItem('frazil_rm_team') || '';
+      var m = _loadSessions(); if(tm && m[tm]){ m[tm].username = newName; _saveSessions(m); }
     } catch(e){}
   }
-  try { await saveConfig('users', users); }
-  catch(e){ alert('Could not save user: ' + (e.message || String(e))); return; }
   renderUserList();
 }
 
@@ -10611,7 +10655,13 @@ function deleteUser(i){
   if(u.builtin){ alert('The built-in admin account cannot be deleted.'); return; }
   if(!confirm(`Delete user "${u.username}"?`)) return;
   users.splice(i, 1);
-  saveConfig('users', users); renderUserList();
+  renderUserList();
+  // The server can refuse (e.g. only the primary admin can remove another admin): put the user back.
+  saveConfig('users', users).catch(e => {
+    users.splice(i, 0, u);
+    renderUserList();
+    alert('Could not delete user: ' + (e.message || String(e)));
+  });
 }
 
 function _toggleNewUserPwMode(){
@@ -13968,10 +14018,10 @@ function descToPlainText(html){
   const s = String(html);
   if(!s) return '';
   // DOM extraction: textContent decodes ALL entities natively (&nbsp; → U+00A0, &amp; → &, …).
-  // A detached element never fetches/executes, so this only parses. Remove script/style/img
-  // nodes so their content/markup never leaks into the text.
-  const d = document.createElement('div');
-  d.innerHTML = s;
+  // Parsed in an INERT document (_inertDiv): a plain detached div would still load an <img> and
+  // fire its onerror (SEC-STAGE1 S4). Remove script/style/img nodes so their content/markup never
+  // leaks into the text.
+  const d = _inertDiv(s);
   d.querySelectorAll('script, style, img').forEach(function(n){ n.remove(); });
   // Preserve word boundaries across blocks - textContent alone fuses "para1.para2."
   // (the regex version inserted spaces at block ends; keep that). Still DOM-based.
@@ -19430,6 +19480,9 @@ async function exportPNG(){
   if(!window.html2canvas){
     const script = document.createElement('script');
     script.src = 'https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js';
+    // SEC-STAGE1 S8: Subresource Integrity - a tampered CDN copy is refused (hash = cdnjs's published SRI).
+    script.integrity = 'sha512-BNaRQnYJYiPSqHHDb58B0yaPfCu+Wgds8Gp/gU33kqBtgNS4tSPHuGibyoeqMV/TJlSKda6FXzoEyYGjTe+vXA==';
+    script.crossOrigin = 'anonymous';
     script.onload = ()=> _doExportPNG();
     document.head.appendChild(script);
   } else {
@@ -19957,12 +20010,11 @@ async function ipDeleteItem(){
   const delJira = tix.length > 0 && confirm(
     `This item has ${tix.length} linked Jira ticket${tix.length!==1?'s':''} (${tix.join(', ')}).\n\nDo you also want to delete the Jira issue${tix.length!==1?'s':''} from Jira?\n\nClick OK to delete from Jira, Cancel to keep them.`);
   try {
+    // SEC-STAGE1 S5: Jira issues first, while the item still links them (see _deleteJiraIssues).
+    const jiraFailed = delJira ? await _deleteJiraIssues(tix) : [];
     await API.del('/api/projects/'+p.id+'?username='+encodeURIComponent(getUsername()));
     const idx = projects.findIndex(x=>x.id===p.id); if(idx>=0) projects.splice(idx,1);
-    if(delJira){
-      for(const t of tix) API.del('/api/jira/issue/'+t).catch(e => { if(typeof showToast==='function') showToast(`Could not delete Jira issue ${t}: ${e.message||e}`,'error'); });
-    }
-    if(typeof showToast==='function') showToast(delJira ? `Deleted item and ${tix.length} Jira issue${tix.length!==1?'s':''}` : 'Item deleted','success');
+    if(typeof showToast==='function') showToast(delJira ? _deleteJiraIssuesMsg(tix.length, jiraFailed) : 'Item deleted', jiraFailed.length ? 'error' : 'success');
     closeItemPage();
     if(viewMode==='list' && typeof renderList==='function') renderList();
     else if(typeof render==='function') render();
@@ -21867,7 +21919,7 @@ function htmlToADF(html){
     flush();
     return out;
   }
-  var root=document.createElement('div'); root.innerHTML=html||'';
+  var root=_inertDiv(html||'');   // SEC-STAGE1 S4: inert parse - the old description is raw stored HTML
   [].slice.call(root.querySelectorAll('table, details.frz-expand, div.frz-panel, img, iframe'))
     .forEach(function(n){ n.parentNode && n.parentNode.removeChild(n); });   // strip local-only (keep <mark>/.frz-mention)
   var content=blocks(root);
@@ -35667,6 +35719,10 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
     _frzPurifyP = new Promise(function(res, rej){
       var s=document.createElement('script');
       s.src='https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js';
+      // SEC-STAGE1 S8: Subresource Integrity - the sanitizer itself must not be swappable by a CDN
+      // compromise. Bump the hash with the version (sha256 cross-checked against jsDelivr's metadata).
+      s.integrity='sha384-+VfUPEb0PdtChMwmBcBmykRMDd+v6D/oFmB3rZM/puCMDYcIvF968OimRh4KQY9a';
+      s.crossOrigin='anonymous';
       s.onload=function(){ _frzInstallPurifyHooks(); res(window.DOMPurify); };
       s.onerror=function(){ rej(new Error('DOMPurify load failed')); };
       document.head.appendChild(s);
@@ -35732,7 +35788,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
   // Strip local-only blocks (tables/panels/expand/images/iframes) so they never reach
   // Jira AND don't perturb change-detection.
   function _frzStripLocalOnly(html){
-    var d=document.createElement('div'); d.innerHTML=html||'';
+    var d=_inertDiv(html||'');   // SEC-STAGE1 S4: inert parse
     [].slice.call(d.querySelectorAll('table, details.frz-expand, div.frz-panel, img, iframe')).forEach(function(n){ n.parentNode && n.parentNode.removeChild(n); });
     return d.innerHTML;
   }
@@ -35833,7 +35889,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
     if(_frzDescTickBusy) return;
     var p=_frzCurItem(); if(!p || !_call('_ipCanWrite', p)) return;
     var all=[].slice.call(document.querySelectorAll('#ipNotes li[data-type="taskItem"]')), idx=all.indexOf(li);
-    var d=document.createElement('div'); d.innerHTML=p.description||'';
+    var d=_inertDiv(p.description||'');   // SEC-STAGE1 S4: inert parse of the stored description
     var target=d.querySelectorAll('li[data-type="taskItem"]')[idx]; if(!target) return;
     var now=target.getAttribute('data-checked')==='true';
     target.setAttribute('data-checked', now?'false':'true');
@@ -36225,7 +36281,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
   window.frzRteEnabled=frzRteEnabled;   // TYPE-TEMPLATE-2: the classic type-template authoring (openTypeTemplate) gates on this beta flag
   // Sanitize an authored template to what will actually be stored/stamped (strips inline-image src like the
   // composer's _sync; the template editor blocks images anyway, so this is just the shared save shape).
-  window._frzSanitizeHTML=function(h){ try{ var d=document.createElement('div'); d.innerHTML=(h||''); [].slice.call(d.querySelectorAll('img[data-att-key]')).forEach(function(im){ im.removeAttribute('src'); }); return frzSanitize(d.innerHTML); }catch(e){ return h||''; } };
+  window._frzSanitizeHTML=function(h){ try{ var d=_inertDiv(h||'');   /* SEC-STAGE1 S4: inert parse */ [].slice.call(d.querySelectorAll('img[data-att-key]')).forEach(function(im){ im.removeAttribute('src'); }); return frzSanitize(d.innerHTML); }catch(e){ return h||''; } };
 
   // Mention typeahead inside the editor - reuses the existing menu + capture-keydown.
   function _frzWireMentions(ed){
