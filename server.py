@@ -1007,6 +1007,9 @@ def init_team_db(team: str):
             created_ts  TEXT NOT NULL,
             edited_ts   TEXT
         );
+        -- Stage 2 (2026-12 review): the item page reads both by item; without these every read scanned the table
+        CREATE INDEX IF NOT EXISTS idx_comments_item   ON comments(item_id);
+        CREATE INDEX IF NOT EXISTS idx_activities_item ON activities(item_id);
         CREATE TABLE IF NOT EXISTS key_counters (
             prefix          TEXT PRIMARY KEY,
             seq             INTEGER NOT NULL DEFAULT 0
@@ -1903,6 +1906,7 @@ boot()
 # ── Rate limiting ─────────────────────────────────────────────────────────────
 _rate: dict = {}
 _rate_last_prune: float = 0.0
+_rate_lock = threading.Lock()   # Stage 2: sync routes run on a thread pool, so two requests could race the dict
 RATE_WINDOW, RATE_MAX = 60, 10
 
 def _check_rate_limit(ip: str, message: str = None):
@@ -1913,15 +1917,16 @@ def _check_rate_limit(ip: str, message: str = None):
     # limit, window, key and 429 status are untouched - this is copy only.
     global _rate_last_prune
     now = time.time()
-    # Prune stale IPs every 5 minutes
-    if now - _rate_last_prune > 300:
-        stale = [k for k, v in _rate.items() if not v or now - v[-1] > RATE_WINDOW]
-        for k in stale:
-            del _rate[k]
-        _rate_last_prune = now
-    attempts = [t for t in _rate.get(ip, []) if now - t < RATE_WINDOW]
-    attempts.append(now)
-    _rate[ip] = attempts
+    with _rate_lock:
+        # Prune stale IPs every 5 minutes
+        if now - _rate_last_prune > 300:
+            stale = [k for k, v in _rate.items() if not v or now - v[-1] > RATE_WINDOW]
+            for k in stale:
+                del _rate[k]
+            _rate_last_prune = now
+        attempts = [t for t in _rate.get(ip, []) if now - t < RATE_WINDOW]
+        attempts.append(now)
+        _rate[ip] = attempts
     if len(attempts) > RATE_MAX:
         raise HTTPException(429, message or f"Too many login attempts. Try again in {RATE_WINDOW} seconds.")
 
