@@ -524,29 +524,20 @@ def test_6399a_classic_projects_only_refreshes_guarded():
     assert all(refreshes), "every classic projects-only refresh must be preceded by the team-change guard"
 
 
-def test_6399a_jira_and_planning_refreshes_guarded_but_timer_excluded():
-    # 6.39.9 extended the guard to 4 more projects-only refreshes (release FF reload, planning server
-    # commit, manual Jira pull-all, item-page Jira sync) but DELIBERATELY leaves the background Jira
-    # sync timer (runBackgroundJiraSync) unguarded - a timer tick must not trigger a surprise reload;
-    # the intersection hardening backstops the composer there.
+def test_6399a_jira_and_planning_refreshes_guarded():
+    # 6.39.9 extended the guard to more projects-only refreshes (release FF reload, planning server commit,
+    # item-page Jira sync, the manual Jira sync). The browser Jira timer (runBackgroundJiraSync) and the old
+    # manual pull-all / pull-now buttons are gone (JIRA-SERVER-SYNC-1, then Stage 3 of the 2026-12 review).
     src = _html()
-    # the guarded MANUAL functions each contain the guard (runManualPullNow is the JIRA-PULL-1 Stage 5
-    # admin "Pull from Jira Now" path - a manual admin refresh, guarded like runManualPullSyncAll).
-    for fn in ("runManualPullSyncAll", "syncJiraFromItemPage", "runManualPullNow", "runJiraSyncNow"):   # JIRA-SYNC-NOW-1
+    for fn in ("syncJiraFromItemPage", "runJiraSyncNow"):   # JIRA-SYNC-NOW-1
         m = re.search(r"async function " + fn + r"\(.*?\)\{.*?\n\}", src, re.DOTALL)
         assert m, fn + " not found"
         assert "_frzTeamChangedSinceBoot()" in m.group(0), fn + " must carry the team-change guard"
-    # background timer stays unguarded but still does a projects-only import. JIRA-PULL-1 Stage 5 adds a
-    # pull-now call to the timer, but it too must NOT reload on a tick - it uses the projects-only import.
-    mb = re.search(r"async function runBackgroundJiraSync\(\)\{.*?\n\}", src, re.DOTALL)
-    assert mb, "runBackgroundJiraSync not found"
-    assert "_frzTeamChangedSinceBoot()" not in mb.group(0), \
-        "the background Jira sync timer must NOT trigger a reload on a tick"
-    assert "projects = data.projects || projects" in mb.group(0), \
-        "the background timer still does its projects-only import (backstopped by the intersection fix)"
-    # total guard call sites across the file (3 core + 4 extended + 1 Stage-5 pull-now + 1 JIRA-SYNC-NOW-1 = 9; timer excluded)
-    assert src.count("if(_frzTeamChangedSinceBoot()){ location.reload()") == 9, \
-        "expected 9 team-change reload guards (3 core + 4 extended + 1 pull-now + 1 sync-now; timer excluded)"
+    for gone in ("runBackgroundJiraSync", "runManualPullSyncAll", "runManualPullNow"):
+        assert "function " + gone + "(" not in src, gone
+    # total guard call sites across the file (3 core + 3 extended + 1 JIRA-SYNC-NOW-1 = 7)
+    assert src.count("if(_frzTeamChangedSinceBoot()){ location.reload()") == 7, \
+        "expected 7 team-change reload guards (3 core + 3 extended + 1 sync-now)"
 
 
 # ── STAGE 6: schedule + the change-reason workflow (preservation stage) ──────────────────────────────

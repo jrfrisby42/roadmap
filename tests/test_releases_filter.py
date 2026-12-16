@@ -46,6 +46,5 @@ def test_release_list_and_detail_follow_the_filters():
     assert "_planFilterPassRb(p, rf, null, p.resolvedBy)" in tab and "prBy[r.id].total>0" in tab
     det = _fn(src, "fillReleaseDetail")
     assert "shownItems.map(" in det and "(filters on)" in det
-    # flags + notes + Mark released keep the whole release
+    # flags + notes keep the whole release (Mark released was removed with the plan-ahead parts, Stage 3)
     assert "items.map(function(p){ return Array.isArray(p.featureFlags)" in det
-    assert "var pr=releaseProgress(r);" in _fn(src, "markReleased")

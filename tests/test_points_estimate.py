@@ -161,24 +161,7 @@ def test_per_item_sync_points_set_the_estimate(client, admin_headers, monkeypatc
     assert p["storyPoints"] == 5 and p["dueWeeks"] == 1 and p["due"] == "2026-10-26"
 
 
-# ── one-time catch-up ─────────────────────────────────────────────────────────────────────────────────
-def test_catchup_changes_default_estimates_and_keeps_hand_typed(team):
-    with server.db(team) as c:
-        c.execute("INSERT OR REPLACE INTO config(key,value) VALUES('pointsEstimate',?)", (json.dumps(PE),))
-        a = server._insert_project(c, {"name": "default", "status": "New", "storyPoints": 3, "dueWeeks": 2, "testWeeks": 2, "start": "2026-10-19"})
-        b = server._insert_project(c, {"name": "typed", "status": "New", "storyPoints": 3, "dueWeeks": 6, "start": "2026-10-19"})
-        server._insert_project(c, {"name": "no points", "status": "New", "dueWeeks": 2})
-    dry = server._points_estimate_catchup(team, "admin", dry=True)
-    assert dry["withPoints"] == 2 and dry["toChange"] == 1 and dry["keptHandTyped"] == 1 and dry["written"] == 0
-    r = server._points_estimate_catchup(team, "admin")
-    assert r["written"] == 1
-    with server.db(team) as c:
-        pa = json.loads(c.execute("SELECT data FROM projects WHERE id=?", (a,)).fetchone()[0])
-        pb = json.loads(c.execute("SELECT data FROM projects WHERE id=?", (b,)).fetchone()[0])
-    assert pa["dueWeeks"] == THREE and pa["due"] == "2026-10-22" and pa["testWeeks"] == 0 and pb["dueWeeks"] == 6
-    assert server._points_estimate_catchup(team, "admin")["toChange"] == 0      # idempotent
-
-
+# ── config key ─────────────────────────────────────────────────────────────────────────────────────────
 def test_config_key_is_registered_and_defaults_off(client, admin_headers):
     cfg = client.get("/api/all", headers=admin_headers).json()["pointsEstimate"]
     assert cfg["enabled"] is False and cfg["rows"][0] == {"upTo": 2, "weeks": 0.142857}

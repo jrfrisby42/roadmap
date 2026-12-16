@@ -260,7 +260,6 @@ Grouped by area. All require `Authorization` + `X-Team` headers unless noted.
 | `DELETE` | `/api/projects/{pid}` | admin |
 | `POST` | `/api/projects/{pid}/recur` | admin/editor — spawn next recurrence |
 | `POST` | `/api/projects/{pid}/sync-children` | admin/editor — pull child items from Jira |
-| `POST` | `/api/projects/{pid}/sync-children-status` | admin/editor — pull child statuses |
 
 ### Config
 | Method | Path | Role |
@@ -304,8 +303,9 @@ Grouped by area. All require `Authorization` + `X-Team` headers unless noted.
 | `DELETE` | `/api/jira/issue/{key}` | admin/editor — unlinks (does NOT delete from Jira) |
 | `POST` | `/api/jira/transition/{key}` | admin/editor |
 | `POST` | `/api/jira/pull/{pid}` | admin/editor — per-item pull sync |
-| `POST` | `/api/jira/sync-status/{pid}` | admin/editor — per-item push status |
-| `POST` | `/api/jira/pull-all` | admin/editor — bulk pull all items |
+| `POST` | `/api/jira/sync-now` | admin - the Org's whole sync (Admin > Jira "Sync now"; the `--sync-jira` timer runs the same job) |
+| `POST` | `/api/jira/pull-all` | admin - refresh every linked item (a step of sync-now; manual use) |
+| `POST` | `/api/jira/pull-now` | admin - import new issues from the mapped projects (a step of sync-now; manual use) |
 
 ### Capacity
 | Method | Path | Role |

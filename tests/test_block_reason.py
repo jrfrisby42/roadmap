@@ -151,10 +151,10 @@ def test_feature_off_never_touches_the_fields(client, team, admin_headers):
     assert r.json().get("blockedNote") == "stale"
 
 
-def test_bulk_status_change_does_not_clear_matching_preblockstatus_boundary(client, team, admin_headers):
-    """The clear lives in update_project. /api/items/bulk writes status directly (it bypasses
-    update_project), so it clears NEITHER blockedReason NOR preBlockStatus - the pre-existing
-    boundary, matched deliberately (blockedReason is exactly as covered as preBlockStatus)."""
+def test_bulk_status_change_clears_the_blocked_fields_too(client, team, admin_headers):
+    """Stage 2 D3 (2026-12 review): /api/items/bulk now runs the same save rules as update_project
+    (_item_save_rules), so a bulk move out of Blocked clears blockedReason, blockedNote and preBlockStatus
+    like a single save does. (Before, bulk wrote status directly and left all three behind.)"""
     _enable_blocked(client, admin_headers)
     pid = _mk(client, admin_headers, status="Blocked", preBlockStatus="Planned",
               blockedReason="Vendor", blockedNote="n")["id"]
@@ -162,10 +162,8 @@ def test_bulk_status_change_does_not_clear_matching_preblockstatus_boundary(clie
                     json={"ids": [pid], "patch": {"status": "In Progress"}}, headers=admin_headers)
     assert r.status_code == 200 and r.json()["updated"] == 1
     stored = _stored(team, pid)
-    # Both survive the bulk move - identical (non-)handling. This documents the boundary; it is
-    # NOT a regression (preBlockStatus already behaved this way before this stage).
-    assert stored.get("blockedReason") == "Vendor"
-    assert stored.get("preBlockStatus") == "Planned"
+    assert "blockedReason" not in stored and "blockedNote" not in stored
+    assert "preBlockStatus" not in stored
 
 
 # ── Dual-list: recurrence spawn drops the fields (a new occurrence is not blocked) ──
