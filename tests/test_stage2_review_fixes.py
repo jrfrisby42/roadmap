@@ -13,7 +13,9 @@
 #8  "Create Jira issue" retry: same requested type only, never an issue already on the item, waits for an
     attempt still running, searches again after a failed one, and adds the remote link on reuse.
 #9  the Blocked flag closes on every saved item that is not in Blocked (bulk + recurring release).
-#10 the Jira assignee-map seed does not bring back an entry an admin removed during the Jira call.
+#10 the Jira assignee-map seed does not bring back an entry an admin removed during the Jira call; a sprints
+    save checks the mirrored sprints on the locked read; the Jira re-parent decides again on a fresh read.
+Round 2: an import unlinks (never deletes) a to-do whose item is not kept.
 """
 import json
 import sqlite3
@@ -332,6 +334,35 @@ def test_import_keeps_digit_string_ids_and_refuses_a_huge_one(client, team, admi
     assert r.status_code == 422 and _blob(team, keep)["name"] == "Still here"
 
 
+def _todo(team, pid, who="admin"):
+    with server.db(team) as c:
+        return c.execute("INSERT INTO todos(username,title,created_ts,updated_ts,item_id,item_key) "
+                         "VALUES(?,?,'2026-12-01','2026-12-01',?,'FRAZ-1')", (who, "Chase it", pid)).lastrowid
+
+
+def _todo_link(team, tid):
+    with server.db(team) as c:
+        r = c.execute("SELECT item_id, item_key FROM todos WHERE id=?", (tid,)).fetchone()
+        return (r["item_id"], r["item_key"]) if r else "deleted"
+
+
+def test_import_unlinks_todos_of_items_it_does_not_keep(client, team, admin_headers):
+    kept, gone = _item(team, name="Kept"), _item(team, name="Gone")
+    t_kept, t_gone = _todo(team, kept), _todo(team, gone)
+    client.post("/api/import", headers=admin_headers,
+                json={"projects": [{"id": kept, "name": "Kept"}], "sourceTeam": team})
+    assert _todo_link(team, t_kept) == (kept, "FRAZ-1")
+    assert _todo_link(team, t_gone) == (None, None)          # the to-do stays, without its link
+
+
+def test_import_from_another_org_unlinks_every_todo(client, team, admin_headers):
+    pid = _item(team, name="Ours")
+    tid = _todo(team, pid)
+    client.post("/api/import", headers=admin_headers,
+                json={"projects": [{"id": pid, "name": "Theirs"}], "sourceTeam": "someotherorg"})
+    assert _todo_link(team, tid) == (None, None)
+
+
 def test_import_moves_the_key_counter_past_the_imported_keys(client, team, admin_headers):
     client.post("/api/import", headers=admin_headers,
                 json={"projects": [{"id": 5, "name": "Old", "itemKey": "FRAZ-40"}]})
@@ -441,3 +472,43 @@ def test_seed_does_not_revive_an_entry_removed_during_the_jira_call(client, team
     with server.db(team) as c:
         cur = json.loads(c.execute("SELECT value FROM config WHERE key='jiraAssigneeMap'").fetchone()["value"])
     assert cur == {"acc-new": "admin"}
+
+
+# ── #10: sprints save ──────────────────────────────────────────────────────────────────────────────────
+def test_sprints_save_checks_the_mirrored_sprints_on_the_locked_read(client, team, admin_headers, monkeypatch):
+    mirrored = {"id": "j-7", "name": "Jira sprint 7", "state": "Active", "jiraSource": {"id": 7}}
+    _set_cfg(team, sprints=[mirrored])
+    # A view of the sprints from before the Jira mirror's last run (the old code checked this copy, read
+    # before its write, so a mirror run in between could be undone).
+    monkeypatch.setattr(server, "_read_sprints", lambda t: [])
+    r = client.put("/api/sprints", headers=admin_headers, json={"sprints": []})
+    assert r.status_code == 409
+    with server.db(team) as c:
+        assert json.loads(c.execute("SELECT value FROM config WHERE key='sprints'").fetchone()["value"]) == [mirrored]
+
+
+# ── #10: Jira re-parent ─────────────────────────────────────────────────────────────────────────────────
+def test_reparent_skips_a_child_unlinked_since_the_scan(team, monkeypatch):
+    rec = _item(team, name="Monthly", recurrence="monthly", jiraTickets=["FRAZ-1"])
+    other = _item(team, name="Other parent")
+    _item(team, name="Copy here", parent=rec, jiraTickets=["FRAZ-2"])
+    moved = _item(team, name="Under the other", parent=other, jiraTickets=["FRAZ-2"])
+    monkeypatch.setattr(server, "_get_jira_children",
+                        lambda t: [{"key": "FRAZ-2", "summary": "Sub", "status": "To Do"}])
+    real, done = server.db, []
+
+    def db(t, immediate=False):
+        if immediate and not done:                         # someone unlinks FRAZ-2 just before the move
+            done.append(1)
+            with real(t) as c:
+                p = server._get_item_blob(c, moved)
+                p["jiraTickets"] = []
+                server._save_project(c, moved, p)
+        return real(t, immediate=immediate)
+    monkeypatch.setattr(server, "db", db)
+    server._do_sync_children(rec, _blob(team, rec), team, "admin")
+    monkeypatch.setattr(server, "db", real)
+    assert done and _blob(team, moved)["parent"] == other
+    with server.db(team) as c:
+        assert not c.execute("SELECT 1 FROM audit_log WHERE project_id=? AND changes LIKE '%jira_reparent%'",
+                             (moved,)).fetchone()

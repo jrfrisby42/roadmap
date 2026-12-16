@@ -10361,6 +10361,10 @@ def bulk_import(body: dict = Body(...), auth: dict = Depends(require_role("admin
                       (_keep_json,))
         if not _same_org and _src is None:
             c.execute("DELETE FROM item_access_grants")
+        # Round 2 nit: a to-do is a person's own note, so it is never deleted here - it only loses its link
+        # when that item is not kept (or the file comes from another Org, where the same number is another item).
+        c.execute("UPDATE todos SET item_id=NULL, item_key=NULL WHERE item_id IS NOT NULL "
+                  "AND item_id NOT IN (SELECT value FROM json_each(?))", (_keep_json,))
         c.execute("DELETE FROM projects")
         _later = []
         for p in _projects:
@@ -16163,8 +16167,9 @@ def _auto_release_recurring(team: str, today_iso: str = None) -> dict:
                          "releaseDate": {"from": old.get("releaseDate"), "to": p.get("releaseDate")},
                          "reason": "recurring item past its due date"})
             out["released"] += 1
-            if released != next((k for k, v in (cfg.get("statusIsBlocked") or {}).items() if v), ""):
-                _clear_blocked_flags(team, [pid], RECUR_ACTOR)   # released straight out of Blocked: close its flag
+            # The item is now Released, not Blocked: close any open Blocked flag, as a single save does
+            # (nothing happens when it has none).
+            _clear_blocked_flags(team, [pid], RECUR_ACTOR)
             try:
                 _notify_item_update(team, pid, old, {**p, "id": pid}, RECUR_ACTOR)
             except Exception as e:

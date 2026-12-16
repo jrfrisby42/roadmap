@@ -18,6 +18,21 @@ this machine; trust the exit code. New file: `tests/test_stage2_lost_edits.py` (
 
 ---
 
+## Round 2 result (2026-12-16): clean, plus the small things
+
+Your round 2 review found nothing blocking. Its small items are done on `stage3-dead-code` (`git diff 6d1a59d..stage3-dead-code`):
+- **To-dos on import:** a to-do is a person's own note, so it is not deleted. It loses its item link (`item_id`, `item_key` set
+  to NULL) when that item is not kept, and every to-do loses its link when the file comes from another Org.
+- **Recurring release / Blocked:** the always-true condition is gone; the release clears any open Blocked flag, with an
+  honest comment (nothing happens when there is none).
+- **#10 tests:** a sprints save that checks a stale copy is refused (409) and the mirrored sprint stays; a re-parent whose
+  child was unlinked just before the locked read leaves it alone and writes no audit row. Both fail on `76938b8`.
+- Not built: keeping grants on an old same-Org export by matching the item key (J.R.'s call; JSON import is rare).
+- Prod: `roadmap-jira-sync.timer` is active (every 5 minutes) and runs the recurring release for every Org before the
+  Jira sync, so the 3 ops items release within 5 minutes of the deploy.
+
+---
+
 ## Round 2 (2026-12-15): fixes for your review
 
 Your first review is answered here; the original request follows below, unchanged. Again **review only**.
