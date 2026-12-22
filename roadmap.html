@@ -2793,7 +2793,7 @@ html.frz-boot body > *:not(#loginWall):not(#pwResetWall):not(#loadingOverlay):no
       <div style="display:flex;flex-direction:column;gap:16px">
         <div style="background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:16px">
           <div style="font-size:13px;font-weight:700;margin-bottom:4px">Export Data</div>
-          <div style="font-size:11px;color:var(--muted);margin-bottom:12px"><strong>Full Backup</strong> is a complete server-side snapshot - every item plus comments, activity, audit log, watchers, planning data, and settings. Use it for backups. <em>Quick Export</em> is a lighter in-browser dump (items + core lists only).</div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:12px"><strong>Full Backup</strong> is a complete server-side snapshot - every item plus comments, activity, audit log, watchers, planning data, and settings, kept as a copy for safekeeping. It is restored on the server, not with Import below. <em>Quick Export</em> is a lighter in-browser dump (items + core lists only) that Import can load.</div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             <button class="btn-save" id="fullBackupBtn">⬇ Full Backup</button>
             <button id="exportDataBtn" style="background:none;border:1px solid var(--border);color:var(--text);padding:7px 14px;border-radius:6px;font-family:'Lato',sans-serif;font-weight:700;font-size:12px;cursor:pointer">⬇ Quick Export</button>
@@ -2801,7 +2801,7 @@ html.frz-boot body > *:not(#loginWall):not(#pwResetWall):not(#loadingOverlay):no
         </div>
         <div style="background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:16px">
           <div style="font-size:13px;font-weight:700;margin-bottom:4px">Import Data</div>
-          <div style="font-size:11px;color:var(--muted);margin-bottom:12px">Load a previously exported JSON file. <strong style="color:var(--accent2)">This will replace all current data.</strong></div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:12px">Load a Quick Export file. <strong style="color:var(--accent2)">This will replace all current data.</strong></div>
           <div style="display:flex;gap:8px;align-items:center">
             <label style="background:var(--accent);color:#fff;padding:7px 16px;border-radius:6px;cursor:pointer;font-family:'Lato',sans-serif;font-weight:700;font-size:13px;white-space:nowrap">
               ⬆ Import JSON
@@ -10276,6 +10276,14 @@ document.getElementById('importFileInput')?.addEventListener('change', e=>{
       if(!data.projects || !Array.isArray(data.projects)){
         status.textContent = '! Invalid file - not a Frazil Flow export.';
         status.style.color = 'var(--accent2)';
+        return;
+      }
+      // RELEASE-B H-4: a Full Backup wraps each item as {id, data}; loading it here turned every item into an
+      // empty shell (the server refuses it too). Stop before anything in the page is replaced.
+      if(data._meta || data.projects.some(p => p && p.data && typeof p.data === 'object' && !('name' in p))){
+        status.textContent = '! This is a Full Backup file. Import loads Quick Export files only; a Full Backup is restored on the server. Nothing was changed.';
+        status.style.color = 'var(--accent2)';
+        e.target.value = '';
         return;
       }
       if(!confirm(`Import data from "${file.name}"?\n\nThis will replace ALL current data including projects, developers, statuses, Spaces, and users.\n\nThis cannot be undone.`)){

@@ -342,7 +342,7 @@ def test_no_recheck_once_the_org_leaves_the_company(client, company, monkeypatch
 
 def test_company_status_is_operator_only_and_hides_the_key(client, company, admin_headers, monkeypatch):
     assert client.get("/api/sys/companies", headers=admin_headers).status_code == 403
-    monkeypatch.setattr(server, "SYS_STATUS_USERS", frozenset({"admin"}))
+    monkeypatch.setattr(server, "SYS_STATUS_USERS", frozenset({f"{company['team']}:admin"}))
     d = client.get("/api/sys/companies", headers=admin_headers).json()
     co = d["companies"][0]
     assert co["id"] == "frazil" and co["keyPresent"] is True and "certKey" not in co
