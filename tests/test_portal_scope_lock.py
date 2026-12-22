@@ -11,6 +11,7 @@ the full list lives behind auth on /api/transfer/targets. And a default-true boo
 presence-only in _migrate_config_keys, or an admin's False reverts on the next boot.
 """
 import json
+import os
 
 import server
 
@@ -27,6 +28,7 @@ def _mk_team(tag, combined="default", product=None):
     (simulates a team predating the key). product name is unique so results can be isolated."""
     slug = _uniq(tag)
     product = product or ("Prod" + slug.upper())
+    os.makedirs(os.path.join(server.TENANTS_DIR, slug), exist_ok=True)   # RELEASE-A: db() no longer makes Org folders
     server.init_team_db(slug)
     with server.db(slug) as c:
         def setcfg(k, v):

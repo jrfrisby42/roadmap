@@ -203,6 +203,13 @@ if "--sync-litestream" in sys.argv:
     _ok = sync_litestream_config(verbose=True)
     sys.exit(0 if _ok else 1)
 
+# RELEASE-A (code review 2026-12-22, H-1): the first word of every other token signed with _sign(). One signing
+# function signs sign-in tokens AND ticket / my-tickets / password / opt-out links, so text such as
+# "reporter:<email>:admin:<expiry>:0" verifies as a sign-in token for an Org called "reporter". No Org may ever
+# carry one of these names, and a sign-in token is accepted only for an Org that exists (_org_exists).
+_RESERVED_ORG_NAMES = frozenset({"ticket", "reporter", "reset", "invite", "ccunsub", "draftatt",
+                                 "todoemailoff", "assignemailoff", "sso"})
+
 # ── Handle --new-team CLI ─────────────────────────────────────────────────────
 if "--new-team" in sys.argv:
     idx = sys.argv.index("--new-team")
@@ -211,8 +218,8 @@ if "--new-team" in sys.argv:
         sys.exit(1)
     raw = sys.argv[idx + 1]
     slug = re.sub(r"[^a-z0-9]", "", raw.lower())
-    if not slug:
-        print(f"Invalid team name: {raw}")
+    if not slug or slug in _RESERVED_ORG_NAMES:
+        print(f"Invalid team name: {raw}" + (" (reserved)" if slug else ""))
         sys.exit(1)
     team_dir = os.path.join("/data/tenants", slug)
     if os.path.exists(team_dir):
@@ -402,10 +409,15 @@ def team_db_path(team: str) -> str:
     return os.path.join(TENANTS_DIR, team, "roadmap.db")
 
 def valid_team(team: str) -> bool:
-    """A team is valid if its directory exists under TENANTS_DIR."""
-    if not team or not re.match(r"^[a-z0-9]+$", team):
+    """A team is valid if its directory exists under TENANTS_DIR and its name is not reserved."""
+    if not team or not re.match(r"^[a-z0-9]+$", team) or team in _RESERVED_ORG_NAMES:
         return False
     return os.path.isdir(os.path.join(TENANTS_DIR, team))
+
+def _org_exists(team: str) -> bool:
+    """RELEASE-A H-1: a real Org = a valid, unreserved name whose database file is on disk. Requests can no
+    longer create one (db() does not make folders): only `--new-team` and boot's development Org do."""
+    return valid_team(team) and os.path.isfile(team_db_path(team))
 
 # ── Password hashing ──────────────────────────────────────────────────────────
 try:
@@ -482,6 +494,10 @@ def mail_configured() -> bool:
     except ImportError:
         return False
 
+# RELEASE-A H-1: an ordinary address only. The old pattern ([^@\s]+) let colons through, and a reporter's
+# email goes into the signed text of their my-tickets link.
+_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$")
+
 def send_email(to_addr: str, subject: str, text_body: str, html_body: str = None):
     """Send one email via the SES API using the instance role. Raises on failure."""
     try:
@@ -556,9 +572,9 @@ def create_token(team: str, username: str, role: str, gen: int = 0) -> str:
 
 def decode_token(token: str) -> dict:
     """Decode and verify a token. Returns {"team","username","role","expiry","gen"} or raises
-    HTTPException. SESSION-SLIDE-1: accepts BOTH the 5-field payload (with gen) AND the legacy
-    4-field payload minted before this deploy - a missing gen reads as 0 - so existing sessions
-    keep working through the deploy."""
+    HTTPException. RELEASE-A H-1: only the 5-field payload (with gen) is accepted - the 4-field form
+    from before SESSION-SLIDE-1 is long gone (tokens last 7 days) - and only for an Org that exists,
+    because other signed links share _sign() and can be shaped to parse as a session."""
     try:
         raw = base64.urlsafe_b64decode(token.encode()).decode()
         parts = raw.rsplit(":", 1)
@@ -568,16 +584,14 @@ def decode_token(token: str) -> dict:
         if not hmac.compare_digest(_sign(payload), sig):
             raise ValueError("bad signature")
         fields = payload.split(":")
-        if len(fields) == 5:
-            team, username, role, expiry_str, gen_str = fields
-        elif len(fields) == 4:                       # legacy pre-deploy token: no gen -> generation 0
-            team, username, role, expiry_str = fields
-            gen_str = "0"
-        else:
+        if len(fields) != 5:
             raise ValueError("malformed")
+        team, username, role, expiry_str, gen_str = fields
         expiry = int(expiry_str)
         if expiry < int(time.time()):
             raise ValueError("expired")
+        if not _org_exists(team):
+            raise ValueError("unknown organization")
         return {"team": team, "username": username, "role": role, "expiry": expiry, "gen": int(gen_str or 0)}
     except (ValueError, Exception) as e:
         raise HTTPException(401, f"Invalid or expired token: {e}")
@@ -630,6 +644,8 @@ def _auth_user_record(team: str, username: str):
         return next((u for u in users if isinstance(u, dict) and u.get("username") == username), None)
     except Exception as e:
         log.warning(f"[Auth] user lookup failed for '{username}'@'{team}': {e}")
+        if "no such table" in str(e):     # RELEASE-A H-1: an Org with no schema has no users - not a transient error
+            return None
         return _AUTH_LOOKUP_FAILED
 
 def _bump_token_gen(user: dict) -> int:
@@ -779,7 +795,11 @@ def db(team: str, immediate: bool = False):
     network calls (Jira, S3, SES) and bcrypt OUT of an immediate block. Reads through another db()
     connection are fine inside one (WAL); a WRITE through another connection would wait on this lock."""
     path = team_db_path(team)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    # RELEASE-A H-1: never create an Org here. This used to makedirs on first touch, so a request naming a
+    # made-up Org created it (and a name like "../x" wrote outside the tenants folder). Org folders come only
+    # from `--new-team` and boot(); anything else is refused.
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", str(team or "")) or not os.path.isdir(os.path.dirname(path)):
+        raise sqlite3.OperationalError(f"unknown organization {team!r}")
     con = sqlite3.connect(path)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
@@ -809,7 +829,11 @@ def _get_init_password(team: str) -> str:
             pw = f.read().strip()
         os.remove(pw_file)
         return pw
-    return "frazil123"  # default initial password - admin must change on first login
+    # RELEASE-A H-1: no shared default password. An Org made without --new-team gets a random one nobody
+    # knows; the operator sets it with reset_password.py.
+    log.warning(f"[Init] Organization {team!r} has no .init_password: its admin gets a random password. "
+                f"Set one with: python reset_password.py {team}")
+    return secrets.token_urlsafe(16)
 
 # ── Team Calendar: default assignment types (Phase 1) ─────────────────────────
 # Config-backed collection (key 'assignmentTypes'), seeded per the feature spec.
@@ -1319,6 +1343,9 @@ def init_team_db(team: str):
         except Exception:
             pass
         _ensure_fts(c)   # FTS5 search index (no-op if fts5 module unavailable)
+        # RELEASE-A H-1: the first admin's password is made only for an Org that has no users yet (it used to be
+        # built on every start, harmless with a fixed default, but a random one would log a warning each time).
+        _has_users = c.execute("SELECT 1 FROM config WHERE key='users'").fetchone() is not None
         defaults = {
             "developers":   [],
             "statuses":     ["In Progress","Planned","In Testing","Released","TBD","Backlogged"],
@@ -1346,7 +1373,7 @@ def init_team_db(team: str):
             "departments":  list(_DEFAULT_DEPARTMENTS),        # DEPT-DEFAULTS-1: seed the standard set on creation
             "products":     [{"name":"Fraznet","builtin":True},
                              {"name":"HubSpot","builtin":True}],
-            "users":        [{"username":"admin","password":_get_init_password(team),
+            "users":        [] if _has_users else [{"username":"admin","password":_get_init_password(team),
                               "builtin":True,"role":"admin","mustChangePassword":True}],
             "types":        [{"name":"Feature","color":""},{"name":"Enhancement","color":""},{"name":"Maintenance","color":""}],
             # Per-type "Scheduled" flag (appears on Gantt + consumes capacity). Default
@@ -2626,7 +2653,7 @@ def intake_submit(team: str, body: dict = Body(...), request: FRequest = None):
         prio = ""                    # portal offers High(2)/Medium(3)/Low(4) only - never Urgent
     if not title:
         raise HTTPException(422, "A short summary (title) is required.")
-    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+    if not _EMAIL_RE.match(email):
         raise HTTPException(422, "A valid email address is required.")
     if not _intake_domain_ok(team, email):
         raise HTTPException(422, "Tickets can only be submitted from an approved email domain. "
@@ -3267,7 +3294,10 @@ def _ticket_status_page(p, comments):
         + '<textarea id="reply" placeholder="Add a reply for the team…" style="width:100%;min-height:66px;padding:9px 11px;border:1px solid #dfe4ea;border-radius:8px;font-family:inherit;font-size:14px;box-sizing:border-box"></textarea>'
         + '<div id="replyMsg" style="font-size:12px;margin:6px 0;display:none"></div>'
         + '<div style="text-align:right"><button id="replyBtn" style="background:#0059A9;color:#fff;border:none;border-radius:8px;padding:9px 18px;font-weight:700;font-size:14px;cursor:pointer">Send reply</button></div></div>')
-    myt = (f'<div style="margin-top:18px;padding-top:14px;border-top:1px solid #eef1f4"><a href="{esc(_my_tickets_url(p.get("reporterEmail")))}" style="color:#0059A9;font-size:13px;font-weight:700;text-decoration:none">← All your tickets</a></div>') if p.get("reporterEmail") else ""
+    # RELEASE-A H-2: anyone holding this page's link (a CC, a department recipient, a replaced reporter, or
+    # whoever submitted the ticket under someone else's address) used to get the reporter's private all-tickets
+    # link here. Now it opens the landing, which emails that link to the address itself.
+    myt = (f'<div style="margin-top:18px;padding-top:14px;border-top:1px solid #eef1f4"><a href="{esc(APP_BASE_URL + "/my-tickets?email=" + _urlq((p.get("reporterEmail") or "").strip(), safe=""))}" style="color:#0059A9;font-size:13px;font-weight:700;text-decoration:none">← All your tickets</a></div>') if p.get("reporterEmail") else ""
     key = p.get("itemKey") or f"#{p.get('id','')}"
     sc_bg, sc_fg, sc_bd = _status_color(p.get("_team", ""), p.get("status"))
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><link rel="icon" type="image/png" href="/favicon.png"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><title>{esc(key)} - Ticket status</title>
@@ -3536,13 +3566,11 @@ async function submitForm(ev){
   }catch(e){ if(window.turnstile){ try{ turnstile.reset(); }catch(_e){} } showErr(e.message||'Submission failed'); btn.disabled=false; }
   return false;
 }
-$('#trackBtn').addEventListener('click', async function(){
+$('#trackBtn').addEventListener('click', function(){
   var em=($('#trackEmail').value||'').trim(), m=$('#trackMsg');
   if(!/^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$/.test(em)){ m.style.display='block'; m.style.color='#a5281c'; m.textContent='Enter a valid email address.'; return; }
-  $('#trackBtn').disabled=true;
-  try{ await fetch('/api/intake-track',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:em})}); }catch(e){}
-  m.style.display='block'; m.style.color='#1f7a34'; m.textContent='If that address has tickets, we just emailed you a link to view them.';
-  $('#trackBtn').disabled=false;
+  // RELEASE-A: the link is requested on the My Tickets page, which carries the verification check.
+  location.href='/my-tickets?email='+encodeURIComponent(em);
 });
 $('#email').value=qs.get('email')||''; $('#name').value=qs.get('name')||'';
 if(['2','3','4'].indexOf(qs.get('priority'))>=0) $('#priority').value=qs.get('priority');
@@ -3723,7 +3751,12 @@ def _my_tickets_landing(email=""):
     the graceful destination for an expired emailed link."""
     esc = html.escape
     pref = esc(email or "")
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><link rel="icon" type="image/png" href="/favicon.png"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><title>Your tickets</title>
+    # RELEASE-A: the request mails any address, so it carries the portal's Turnstile check when keys are set.
+    ts_script = ('<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>'
+                 if _turnstile_enabled() else "")
+    ts_widget = (f'<div class="cf-turnstile" data-sitekey="{esc(TURNSTILE_SITE_KEY)}" data-theme="light" style="margin-top:10px"></div>'
+                 if _turnstile_enabled() else "")
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><link rel="icon" type="image/png" href="/favicon.png"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><title>Your tickets</title>{ts_script}
 <style>body{{margin:0;background:#f4f6f9;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#1f2733;padding:28px 16px}}
 .card{{max-width:480px;margin:0 auto;background:#fff;border:1px solid #e3e8ee;border-radius:14px;overflow:hidden;box-shadow:0 6px 26px rgba(20,40,70,.07)}}
 .hd{{background:#0059A9;color:#fff;padding:15px 24px;font-weight:700;font-size:16px}}.bd{{padding:22px 24px}}
@@ -3735,6 +3768,7 @@ button{{margin-top:10px;width:100%;background:#0059A9;color:#fff;border:0;border
 <p style="margin:0 0 16px;color:#6b7280;font-size:13px">Enter the email you used to submit tickets and we'll send you a private link to your list.</p>
 <label style="display:block;font-size:12px;font-weight:700;margin-bottom:5px">Your email</label>
 <input id="em" type="email" placeholder="you@example.com" value="{pref}">
+{ts_widget}
 <button type="button" id="go">Email me my tickets link</button>
 <div id="m" style="font-size:13px;margin-top:10px;display:none"></div>
 <div style="text-align:center;margin-top:16px"><a href="{esc(APP_BASE_URL)}/report{('?email=' + _urlq(email, safe='')) if email else ''}" style="color:#0059A9;font-size:13px;font-weight:700;text-decoration:none">+ Submit a new ticket</a></div>
@@ -3742,8 +3776,13 @@ button{{margin-top:10px;width:100%;background:#0059A9;color:#fff;border:0;border
 <script>(function(){{var b=document.getElementById('go'),e=document.getElementById('em'),m=document.getElementById('m');
 b.addEventListener('click',async function(){{var v=(e.value||'').trim();
 if(!/^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$/.test(v)){{m.style.display='block';m.style.color='#a5281c';m.textContent='Enter a valid email address.';return;}}
-b.disabled=true;try{{await fetch('/api/intake-track',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{email:v}})}});}}catch(err){{}}
-m.style.display='block';m.style.color='#1f7a34';m.textContent='If that address has tickets, we just emailed you a link to view them.';b.disabled=false;}});
+var cf=document.querySelector('[name="cf-turnstile-response"]');
+if(cf&&!cf.value){{m.style.display='block';m.style.color='#a5281c';m.textContent='Please complete the verification first.';return;}}
+b.disabled=true;var ok=true;try{{var r=await fetch('/api/intake-track',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{email:v,turnstileToken:(cf&&cf.value)||''}})}});ok=r.ok;}}catch(err){{}}
+if(window.turnstile){{try{{turnstile.reset();}}catch(_e){{}}}}
+m.style.display='block';
+if(!ok){{m.style.color='#a5281c';m.textContent='That request could not be sent. Check the address, complete the verification and try again.';b.disabled=false;return;}}
+m.style.color='#1f7a34';m.textContent='If that address has tickets, we just emailed you a link to view them.';b.disabled=false;}});
 if(e.value)e.focus();}})();</script></body></html>"""
 
 @app.get("/my-tickets", response_class=HTMLResponse)
@@ -3809,8 +3848,11 @@ def intake_track(body: dict = Body(...), request: FRequest = None):
     ip = (request.client.host if request else "unknown")
     _check_rate_limit("intake-track:" + ip)
     email = (body.get("email") or "").strip()
-    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+    if not _EMAIL_RE.match(email):
         raise HTTPException(422, "A valid email address is required.")
+    # RELEASE-A: this mails any address, so it carries the portal's bot check (fail-closed when keys are set).
+    if _turnstile_enabled() and not _verify_turnstile(body.get("turnstileToken") or "", ip):
+        raise HTTPException(422, "Please complete the verification.")
     if mail_configured():
         try:
             url = _my_tickets_url(email)
@@ -8617,7 +8659,7 @@ def put_resolved_by(pid: int, body: dict = Body(...), auth: dict = Depends(requi
 _CC_LIST_CAP = 20
 
 def _valid_email(e: str) -> bool:
-    return bool(re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", (e or "").strip()))
+    return bool(_EMAIL_RE.match((e or "").strip()))
 
 def _cc_unsub_token(team: str, pid, email: str) -> str:
     """Stateless per-(item,address) unsubscribe token - no storage, mirrors _ticket_token."""

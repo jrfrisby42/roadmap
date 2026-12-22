@@ -25,6 +25,15 @@ os.environ["TOKEN_SECRET"] = "test-secret-do-not-use-in-prod"
 # Neutralise Jira so no test can make a network call.
 os.environ["JIRA_EMAIL"] = ""
 os.environ["JIRA_API_TOKEN"] = ""
+# RELEASE-A (review P-3): no test may reach Amazon SES or S3. MAIL_FROM used to default to a real address, so
+# a test that did not stub mail could send through this machine's AWS sign-in. With no From address
+# mail_configured() is False, and with no AWS credentials any boto3 call fails before it leaves the machine.
+os.environ["MAIL_FROM"] = ""
+for _k in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+    os.environ.pop(_k, None)
+os.environ["AWS_CONFIG_FILE"] = os.devnull
+os.environ["AWS_SHARED_CREDENTIALS_FILE"] = os.devnull
+os.environ["AWS_EC2_METADATA_DISABLED"] = "true"
 
 # Make the repo root importable (tests/ lives one level down).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -69,6 +78,32 @@ def _create_token_for_existing_user(team_slug, username, role, gen=0):
 
 
 server.create_token = _create_token_for_existing_user
+
+
+# RELEASE-A H-1: a new Org no longer gets a shared default password (it gets a random one). The suite logs in as
+# admin / frazil123, so a test Org created without a .init_password file keeps that password here. The real
+# function stays reachable as server._get_init_password.__wrapped__.
+_real_get_init_password = server._get_init_password
+
+
+def _test_init_password(team_slug):
+    if os.path.exists(os.path.join(server.TENANTS_DIR, team_slug, ".init_password")):
+        return _real_get_init_password(team_slug)
+    return "frazil123"
+
+
+_test_init_password.__wrapped__ = _real_get_init_password
+server._get_init_password = _test_init_password
+
+
+@pytest.fixture(autouse=True)
+def _no_real_email(monkeypatch):
+    """RELEASE-A (review P-3): a test that turns mail on (mail_configured -> True) but forgets to stub the
+    sender must fail loudly, not reach SES. Tests that stub send_email themselves override this."""
+    def _blocked(*a, **k):
+        raise RuntimeError("real email is blocked in tests - stub server.send_email")
+    monkeypatch.setattr(server, "send_email", _blocked)
+    monkeypatch.setattr(server, "send_email_attachment", _blocked)
 
 _team_counter = {"n": 0}
 

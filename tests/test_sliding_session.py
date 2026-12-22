@@ -3,7 +3,7 @@
 Renewal is delivered as an `X-Renew-Token` response header from `require_auth`, only past
 half-life, and only AFTER the revocation + generation checks (so a revoked or bumped user never
 receives a fresh token). Generation is a live per-request check on a `config['users']` field
-(no DB column). Legacy 4-field tokens (no gen) minted before the deploy keep working.
+(no DB column). Legacy 4-field tokens (no gen) are refused since Release A (code review 2026-12-22, H-1).
 """
 import base64
 import json
@@ -76,13 +76,12 @@ def test_past_halflife_token_is_renewed(client, team):
 
 # ── Legacy (pre-deploy) tokens ────────────────────────────────────────────────────────
 
-def test_legacy_4field_token_authenticates_and_upgrades(client, team):
+def test_legacy_4field_token_is_refused(client, team):
+    # RELEASE-A (code review 2026-12-22, H-1): the 4-field form from before SESSION-SLIDE-1 is no longer accepted.
+    # Every live session was renewed into the 5-field form long ago (tokens last 7 days), and the 4-field shape is
+    # what let a my-tickets link signature pass as a sign-in token.
     r = client.get("/api/all", headers=_hdr(team, _legacy_tok(team, "u1", "editor", 100)))
-    assert r.status_code == 200                 # gen treated as 0 -> authenticates
-    nt = r.headers.get("X-Renew-Token")
-    assert nt, "a legacy token past half-life should be renewed (upgraded)"
-    d = server.decode_token(nt)                 # renewed token is a valid 5-field token, gen 0
-    assert d["gen"] == 0 and d["username"] == "u1" and d["role"] == "editor"
+    assert r.status_code == 401
 
 
 # ── Generation ("sign out everywhere") ────────────────────────────────────────────────
