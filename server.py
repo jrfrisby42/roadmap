@@ -2000,6 +2000,37 @@ if any(":" not in u for u in SYS_STATUS_USERS):
 def _is_operator(auth: dict) -> bool:
     return f"{auth.get('team', '')}:{auth.get('username', '')}" in SYS_STATUS_USERS
 
+# RELEASE-C M-1 (code review 2026-12-22): the Jira projects each Org may use, set by the operator in .env as
+# JIRA_ORG_PROJECTS="org:PROJ,org:PROJ". One Jira account serves every Org, so an Org's admin must not be able
+# to point Flow at another team's Jira project (an admin of any Org could map, read, edit and delete issues in
+# any project). "*:*" allows every Org every project: local development and tests only. Unset = no Org may use
+# any Jira project (fail closed).
+_JIRA_PROJECT_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,19}$")
+
+def _parse_jira_org_projects(raw: str) -> dict:
+    out = {}
+    for entry in (raw or "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        org, _, proj = entry.partition(":")
+        org, proj = org.strip().lower(), proj.strip().upper()
+        if org and (proj == "*" or _JIRA_PROJECT_RE.match(proj)):
+            out.setdefault(org, set()).add(proj)
+        else:
+            print(f"[Jira] JIRA_ORG_PROJECTS entry ignored (expected org:PROJECT): {entry!r}")
+    return out
+
+JIRA_ORG_PROJECTS = _parse_jira_org_projects(os.environ.get("JIRA_ORG_PROJECTS", ""))
+
+def _jira_project_allowed(team: str, proj) -> bool:
+    """Is Jira project `proj` one the operator allows Org `team` to use?"""
+    proj = str(proj or "").strip().upper()
+    if not _JIRA_PROJECT_RE.match(proj):
+        return False
+    allowed = JIRA_ORG_PROJECTS.get(str(team or "").lower(), set()) | JIRA_ORG_PROJECTS.get("*", set())
+    return "*" in allowed or proj in allowed
+
 app = FastAPI(title="Frazil Flow", version=APP_VERSION)
 
 # ── Uncaught-exception handler ───────────────────────────────────────────────
@@ -2047,13 +2078,64 @@ _allowed_origins = os.environ.get("CORS_ORIGINS", "").split(",")
 _allowed_origins = [o.strip() for o in _allowed_origins if o.strip()]
 _configure_cors(app, _allowed_origins)
 
+# RELEASE-C M-14 (code review 2026-12-22): a content security policy for the app page, which holds the sign-in
+# tokens. REPORT-ONLY for now (J.R. 2026-12-23): browsers report what it would block to /api/csp-report and block
+# nothing. After a week of reports, the parts that hold are enforced. ~320 inline handlers and the shell's eval()
+# mean 'unsafe-inline' / 'unsafe-eval' stay; the value is in limiting WHERE the page can load from and send to.
+_CSP_POLICY = "; ".join([
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://esm.sh https://cdn.jsdelivr.net https://cdnjs.cloudflare.com",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' data: https://fonts.gstatic.com",
+    "img-src 'self' data: blob: https://*.amazonaws.com",
+    "connect-src 'self' https://*.amazonaws.com https://esm.sh https://cdn.jsdelivr.net",
+    "frame-src https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com https://www.loom.com",
+    "worker-src 'self'",
+    "manifest-src 'self'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'self'",
+    "report-uri /api/csp-report",
+])
+_CSP_SEEN = {}   # (directive, blocked) -> count, this process
+
 def _app_shell_response() -> HTMLResponse:
     """roadmap.html, marked X-Flow-Shell so the service worker keeps ONLY the app page as its offline copy
     (never /audit, /report, /ticket... which are server-rendered pages on the same origin). BOOT-STUCK-1."""
     if not os.path.exists(HTML):
         raise HTTPException(404, "roadmap.html not found next to server.py")
     with open(HTML, encoding="utf-8") as f:
-        return HTMLResponse(content=f.read(), headers={"X-Flow-Shell": "1"})
+        return HTMLResponse(content=f.read(), headers={"X-Flow-Shell": "1",
+                                                       "Content-Security-Policy-Report-Only": _CSP_POLICY})
+
+@app.post("/api/csp-report")
+async def csp_report(request: FRequest):
+    """RELEASE-C M-14: browsers post what the report-only policy would have blocked. Public (browsers send no
+    token); reads at most 16 KB; logs each (directive, blocked source) once per process, then only counts it.
+    Read them with: sudo journalctl -u roadmap | grep "\\[CSP\\]" """
+    from urllib.parse import urlsplit
+    data = b""
+    async for chunk in request.stream():
+        data += chunk
+        if len(data) > 16384:
+            return Response(status_code=204)
+    try:
+        rep = json.loads(data or b"{}")
+        rep = rep.get("csp-report", rep) if isinstance(rep, dict) else {}
+        directive = str(rep.get("effective-directive") or rep.get("violated-directive") or "?")[:60]
+        blocked = str(rep.get("blocked-uri") or "?")
+        blocked = blocked.split("?", 1)[0][:120]
+        doc = urlsplit(str(rep.get("document-uri") or "")).path[-80:]
+        key = (directive, blocked)
+        if key not in _CSP_SEEN and len(_CSP_SEEN) < 500:
+            _CSP_SEEN[key] = 1
+            log.warning(f"[CSP] would block {directive} {blocked} (page {doc})")
+        elif key in _CSP_SEEN:
+            _CSP_SEEN[key] += 1
+    except Exception:
+        pass
+    return Response(status_code=204)
 
 @app.get("/", response_class=HTMLResponse)
 def root():
@@ -3155,7 +3237,9 @@ def _intake_send_emails(team, item, pid):
             secondary=("View all your tickets", _my_tickets_url(reporter_email)))
         text = (f"We've received your ticket {key}: {item.get('name','')}\nStatus: {item.get('status','')}\n\n"
                 f"Track it: {url}\nAll your tickets: {_my_tickets_url(reporter_email)}\n")
-        try: send_email(reporter_email, f"[{key}] Ticket received - {item.get('name','')}", text, body)
+        # RELEASE-C M-4: a neutral subject. The portal lets anyone address this email, so the submitter's
+        # own title in the subject made it a way to send words of their choosing from our domain.
+        try: send_email(reporter_email, f"[{key}] Ticket received", text, body)
         except Exception as e: log.warning(f"[Intake] reporter email failed for {pid}: {e}")
     notify  = _intake_notify_email(team, item.get("product") or "")
     # Stamp the team slug (+ item key) so a staff click lands on the RIGHT team's item, not
@@ -3632,9 +3716,16 @@ def ticket_status(team: str = "", id: str = "", t: str = ""):
         crows = c.execute(
             "SELECT author, body, created_ts, source FROM comments WHERE item_id=? ORDER BY id ASC", (pid,)
         ).fetchall()
+        _urow = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
     p = json.loads(row["data"]); p["id"] = pid; p["_team"] = team_s
+    try:
+        _viewers = {u.get("username") for u in json.loads(_urow["value"]) if isinstance(u, dict)
+                    and u.get("role") == "viewer"} if _urow else set()
+    except Exception:
+        _viewers = set()
     comments = [dict(c) for c in crows
-                if c["source"] == "portal" or re.search(r'@reporter\b', c["body"] or '', re.I)]
+                if c["source"] == "portal" or (re.search(r'@reporter\b', c["body"] or '', re.I)
+                                               and c["author"] not in _viewers)]   # RELEASE-C: viewers' notes stay internal
     return HTMLResponse(_ticket_status_page(p, comments), headers={"Cache-Control": "no-cache"})
 
 @app.post("/api/ticket-reply")
@@ -5592,6 +5683,82 @@ SERVER_OWNED_FIELDS = ("reporter", "reporterEmail", "source", "createdAt", "spri
                        "checklist")                   # CHECKLIST-1: tickable steps - endpoint-mediated (POST .../checklist/{sid}/check,
                                                       # PUT .../checklist) so a stale full-item save can never undo a tick
 
+# ── RELEASE-C (code review 2026-12-22 H-6/M-4/M-5): what an item save may contain ─────────────────────────────
+# Create and update stored any key of any type, so an editor's direct API call could plant script in fields the
+# page prints raw (story points, status), or megabytes in one field that /api/all then sent to everyone.
+# _check_item_fields runs on every create and update. Types and sizes are enforced now; a field name not on
+# these lists is only LOGGED in this step (J.R. 2026-12-23: log for a week, then drop unknown keys).
+_ITEM_CLIENT_FIELDS = frozenset({
+    "name", "status", "type", "product", "dev", "assignee", "priority", "departments", "location",
+    "start", "due", "dueWeeks", "dueWeeksSource", "testWeeks", "revised", "expected", "delay", "releaseDate",
+    "release", "releaseNumber", "releaseNotes", "parent", "requires", "parallel", "parallelResources",
+    "hidden", "archived", "description", "notes", "resolution", "resolutionType", "storyPoints", "sprintId",
+    "featureFlags", "ignoreConflictsWith", "recurrence", "syncChildren", "links", "attachments",
+    "jiraTickets", "jiraCache", "jiraLastSync", "jiraSource", "importBatch", "importRef", "importSource",
+    "deferred", "deferReason", "deferNote", "deferRevisit", "preBlockStatus", "blockedReason", "blockedNote",
+    "revokedAt", "itemKey", "startAuto", "updated_ts", "departmentsDropped",
+    "reporterPick", "pendingAttachments", "pendingLinks",                     # create only, consumed there
+    "_childIds", "_childSynced", "_shBackfilled",                             # page bookkeeping, known
+})
+_ITEM_TEXT_CAPS = {"name": 500, "description": 4_000_000, "notes": 4_000_000, "resolution": 4_000_000,
+                   "releaseNotes": 4_000_000}
+_ITEM_FIELD_CAP = 1_000_000      # any other single field, JSON-encoded (known or not: step 1 must not refuse a
+                                 # field the page really sends; step 2 drops unknown names instead)
+_ITEM_UNKNOWN_SEEN = set()       # (team, key) already logged by this process
+_ISO_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+def _check_item_fields(team: str, body: dict, statuses, old: dict = None) -> None:
+    """Refuse (422) wrong types and oversize values in an item create/update body, in place coercing a numeric
+    string in storyPoints to a number. `old` is the stored item on update (None on create)."""
+    old = old or {}
+    # Status: one of the Org's statuses, for every role (only contributors were checked). An unchanged
+    # status passes, so an item whose status was later renamed away can still be saved.
+    if "status" in body:
+        st = body["status"]
+        if st is not None and not isinstance(st, str):
+            raise HTTPException(422, "Status must be text")
+        if st and st != old.get("status") and statuses and st not in statuses:
+            raise HTTPException(422, f'"{str(st)[:60]}" is not one of this Organization\'s statuses')
+    if "storyPoints" in body:
+        sp = body["storyPoints"]
+        if sp is not None and sp != "":
+            if isinstance(sp, bool):
+                raise HTTPException(422, "Story points must be a number")
+            if isinstance(sp, str):
+                try:
+                    sp = float(sp.strip())
+                except ValueError:
+                    raise HTTPException(422, "Story points must be a number")
+                sp = int(sp) if sp.is_integer() else sp
+            if not isinstance(sp, (int, float)) or sp != sp or sp < 0 or sp > 1_000_000:
+                raise HTTPException(422, "Story points must be a number from 0 up")
+            body["storyPoints"] = sp
+    if "deferRevisit" in body:
+        dr = body["deferRevisit"]
+        if dr not in (None, "") and not (isinstance(dr, str) and _ISO_DAY_RE.match(dr)):
+            raise HTTPException(422, "Revisit must be a date (YYYY-MM-DD)")
+    for k, v in body.items():
+        cap = _ITEM_TEXT_CAPS.get(k)
+        if cap is not None:
+            if v is not None and not isinstance(v, str):
+                raise HTTPException(422, f"{k} must be text")
+            if v and len(v) > cap:
+                raise HTTPException(422, f"{k} is too long ({len(v):,} characters; the limit is {cap:,})")
+            continue
+        known = k in _ITEM_CLIENT_FIELDS or k in SERVER_OWNED_FIELDS
+        limit = _ITEM_FIELD_CAP
+        if isinstance(v, (str, list, dict)):
+            try:
+                n = len(v) if isinstance(v, str) else len(json.dumps(v))
+            except (TypeError, ValueError):
+                raise HTTPException(422, f"{str(k)[:40]} has a value that can't be stored")
+            if n > limit:
+                raise HTTPException(422, f"{str(k)[:40]} is too large ({n:,} characters; the limit is {limit:,})")
+        if not known and (team, k) not in _ITEM_UNKNOWN_SEEN and len(_ITEM_UNKNOWN_SEEN) < 2000:
+            _ITEM_UNKNOWN_SEEN.add((team, k))
+            log.warning(f"[ItemFields] {team}: unknown item field {str(k)[:60]!r} kept (Release C logs these; "
+                        "a later release drops them)")
+
 RECURRENCE_SKIP_KEYS = {
     # instance-specific / per-cycle fields a new occurrence starts fresh (incl. itemKey, which
     # MUST be stripped: inheriting the parent's key trips the unique item_key index -> 500)
@@ -6236,6 +6403,15 @@ def create_project(body: dict, auth: dict = Depends(require_role("admin", "edito
     # REPORTER-EDIT-1: the New Item form may name the reporter (someone who emailed the team). Validated
     # like the change endpoint; an outside reporter makes the item a ticket and (notify, default on) gets
     # the "we've received your ticket" email after the insert. Without a pick the creator is the reporter.
+    # RELEASE-C M-4: fields the server sets are not taken from a create body (update already restores them).
+    # A client-set reporterEmail + source made any item a "portal ticket" whose @reporter comments emailed an
+    # address of the client's choosing; recurrence_parent could fake a successor; the reporter is the creator
+    # unless the New Item form names one through reporterPick (validated below).
+    for _k in ("reporter", "reporterEmail", "source", "createdAt", "completedAt", "firstResponseAt", "resolvedBy",
+               "sprintHistory", "recurrence_parent", "hubspotId", "basis", "pausedSince",
+               "jiraLastKnownStatus", "jiraSyncSkipped", "jiraFeatureFlags"):
+        body.pop(_k, None)
+    _check_item_fields(team, body, _cfg_val(team, "statuses", []) or [])
     _rep_pick = body.pop("reporterPick", None)
     _rep_notify = False
     if _rep_pick:
@@ -6456,6 +6632,8 @@ def update_project(pid: int, body: dict, background: BackgroundTasks = None,
     # present and it no longer matches the row's current updated_ts, someone else
     # edited the item first → 409 (opt-in: callers that omit it are unaffected).
     base_updated_ts = body.pop("_baseUpdatedTs", None)
+    if body.get("status") is not None and not isinstance(body.get("status"), str):   # RELEASE-C: the role checks
+        raise HTTPException(422, "Status must be text")                              # below use it as a key
     # Server-side rounding of parallelResources before save
     if "parallelResources" in body:
         body["parallelResources"] = round_up_to_quarter(body["parallelResources"])
@@ -6574,6 +6752,7 @@ def update_project(pid: int, body: dict, background: BackgroundTasks = None,
         # CLASS. (The itemKey/attachments guards below are now belt-and-suspenders
         # for the stale-SENT case; stale-sent server fields on a full-blob PUT are
         # tracked separately under T3 / optimistic concurrency.)
+        _check_item_fields(team, body, statuses_cfg, old)   # RELEASE-C H-6/M-5
         merged = {**old, **body}
         merged.pop("id", None)   # id is the column, never stored in the blob
         # Attachments are managed ONLY by the attachment endpoints; itemKey is
@@ -7128,6 +7307,10 @@ def bulk_update_items(body: dict = Body(...),
         raise HTTPException(400, f"Fields not allowed in bulk edit: {', '.join(sorted(bad))}")
     if "archived" in patch:
         patch["archived"] = bool(patch["archived"])
+    if "status" in patch:   # RELEASE-C H-6: one of the Org's statuses
+        _sts = _cfg_val(team, "statuses", []) or []
+        if not isinstance(patch["status"], str) or (_sts and patch["status"] not in _sts):
+            raise HTTPException(422, f'"{str(patch["status"])[:60]}" is not one of this Organization\'s statuses')
     if "release" in patch:   # RELEASE-FROM-SHIPPED-1: an existing release id, or "" to unlink
         rid = patch["release"] if isinstance(patch["release"], str) else None
         if rid is None:
@@ -7429,6 +7612,13 @@ def set_config(key: str, response: Response, body = Body(...), username: str = "
     # back into any list write (inject-and-accept - never fail a well-meaning write; the caller's
     # intent for other views still lands). A null body means "all enabled" (the default) and is
     # accepted as-is; the admin UI resets by enabling all, not by writing null.
+    if key == "jiraProjectMapping":   # RELEASE-C M-1: an admin maps only the Jira projects the operator allows
+        if not isinstance(body, dict):
+            raise HTTPException(422, "jiraProjectMapping must map each Space to a Jira project key")
+        _bad = sorted({str(v) for v in body.values() if v and not _jira_project_allowed(team, v)})
+        if _bad:
+            raise HTTPException(422, f"Jira project {', '.join(_bad)} is not enabled for this Organization. "
+                                     "The Jira projects each Organization may use are set on the server.")
     if key == "enabledViews" and isinstance(body, list):
         for _always in ("my-home", "admin"):
             if _always not in body:
@@ -9638,8 +9828,9 @@ def _notify_on_comment(team, item_id, author, text, parent_id=None, author_role=
             notified.add(pa)
     watchers = _get_watchers(team, item_id) - notified          # avoid double-notifying the mentioned / replied-to
     _notify(team, watchers, "watch_comment", item_id, name, f"{author} commented on {name or 'an item'}", author)
-    # Portal reporter: a comment mentioning the literal @reporter emails them the note.
-    if re.search(r'@reporter\b', text or '', re.I):
+    # Portal reporter: a comment mentioning the literal @reporter emails them the note. RELEASE-C (J.R.
+    # 2026-12-23): not a viewer's comment - a viewer's note stays internal (no email, not on the ticket page).
+    if author_role != "viewer" and re.search(r'@reporter\b', text or '', re.I):
         try:
             _notify_reporter_comment(team, item_id, text)
         except Exception as e:
@@ -10136,6 +10327,8 @@ def create_todo(body: dict = Body(...), auth: dict = Depends(require_auth)):
     title = (body.get("title") or "").strip()
     if not title:
         raise HTTPException(400, "A to-do needs a title")
+    if len(title) > _TODO_TITLE_MAX:   # RELEASE-C M-5
+        raise HTTPException(422, f"A to-do title can be at most {_TODO_TITLE_MAX} characters")
     status = body.get("status") or "Today"
     if status not in TODO_STATUSES:
         raise HTTPException(400, "Invalid status")
@@ -10185,6 +10378,8 @@ def update_todo(tid: int, body: dict = Body(...), auth: dict = Depends(require_a
             title = (body.get("title") or "").strip()
             if not title:
                 raise HTTPException(400, "A to-do needs a title")
+            if len(title) > _TODO_TITLE_MAX:   # RELEASE-C M-5
+                raise HTTPException(422, f"A to-do title can be at most {_TODO_TITLE_MAX} characters")
         status = cur["status"]
         if "status" in body:
             status = body.get("status")
@@ -10416,6 +10611,7 @@ def bulk_import(body: dict = Body(...), auth: dict = Depends(require_role("admin
     else:
         _imp_dept_vocab = _configured_departments(team)
     _imp_dept_dropped = 0
+    _imp_jira_dropped = 0   # RELEASE-C M-1
     # D5: ONE transaction - users check, delete, every item and every config key commit together or not at all
     # (config used to be written key by key in separate transactions after the items).
     if body.get("users"):
@@ -10460,6 +10656,13 @@ def bulk_import(body: dict = Body(...), auth: dict = Depends(require_role("admin
                     isinstance(r, dict) and r.get("system") == _TRANSFER_SYSTEM and r.get("status") == "pending")]
             if "assignee" in p:
                 p["assignee"] = _resolve_assignee(c, p.get("assignee"), users=_import_users)   # heal display-name assignees on restore
+            # RELEASE-C M-1: Import used to skip the link check, so a file could link (and so bring into scope) an
+            # issue in any Jira project. Links into projects the operator does not allow this Org are dropped.
+            if isinstance(p.get("jiraTickets"), list):
+                _kept_tix = [t for t in p["jiraTickets"] if _JIRA_KEY_RE.match(str(t or "").strip().upper())
+                             and _jira_project_allowed(team, str(t).strip().upper().split("-", 1)[0])]
+                _imp_jira_dropped += len(p["jiraTickets"]) - len(_kept_tix)
+                p["jiraTickets"] = _kept_tix
             if _keep is not None:
                 _insert_project(c, p, pid=_keep)
             else:
@@ -10486,7 +10689,8 @@ def bulk_import(body: dict = Body(...), auth: dict = Depends(require_role("admin
     if _imp_dept_dropped:
         _imp_changes["itemsWithDeptDropped"] = _imp_dept_dropped   # DEPT-PICKER-1: per-item detail is on each blob's departmentsDropped
     write_audit(team, "import", username, changes=_imp_changes)
-    return {"ok": True, "imported": len(body.get("projects", [])), "itemsWithDeptDropped": _imp_dept_dropped}
+    return {"ok": True, "imported": len(body.get("projects", [])), "itemsWithDeptDropped": _imp_dept_dropped,
+            "jiraLinksDropped": _imp_jira_dropped}
 
 # ── Audit log viewer ──────────────────────────────────────────────────────────
 def _audit_forbidden_page(team: str) -> str:
@@ -10733,7 +10937,9 @@ def _jira_mapped_projects(team: str, c=None):
         pmap = json.loads(prow["value"]) if prow else {}
     except Exception:
         pmap = {}
-    return {str(v).strip().upper() for v in (pmap.values() if isinstance(pmap, dict) else []) if v}
+    # RELEASE-C M-1: only the projects the operator allows this Org count as mapped.
+    return {str(v).strip().upper() for v in (pmap.values() if isinstance(pmap, dict) else [])
+            if v and _jira_project_allowed(team, v)}
 
 def _jira_unmapped(keys, mapped) -> list:
     """The keys (as given) that are not a well-formed key in one of the `mapped` projects."""
@@ -10789,7 +10995,8 @@ def _jira_keys_in_scope(team: str, keys) -> set:
                     continue
                 if isinstance(tix, list):
                     linked.update(str(t).strip().upper() for t in tix)
-            ok.update(k for k in rest if k in linked)
+            # RELEASE-C M-1: a linked issue counts only in a project the operator allows this Org.
+            ok.update(k for k in rest if k in linked and _jira_project_allowed(team, k.split("-", 1)[0]))
     return ok
 
 def _jira_key_in_scope(team: str, key: str) -> bool:
@@ -10988,6 +11195,15 @@ def _insert_activity(body: dict, team: str) -> dict:
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     activity_type = body.get("activity_type", "")
     item_id = body.get("item_id")
+    # RELEASE-C H-6: the id is printed into the notification menu and click handlers, so it must be a number.
+    if item_id in (None, ""):
+        item_id = None
+    else:
+        try:
+            item_id = int(item_id)
+        except (TypeError, ValueError):
+            raise HTTPException(422, "item_id must be an item number")
+    body["item_id"] = item_id
 
     # Deduplicate: if an OPEN or READ activity of the same type already exists for this item, update it
     # instead of inserting a second. Read (not just Open) matters: the client rules engine re-POSTs the
@@ -11140,9 +11356,25 @@ def _jira_upstream_error(code: int, msg: str) -> HTTPException:
         return HTTPException(502, "Jira refused the request: Flow's Jira account may not have access to this." + jira_said)
     return HTTPException(code, msg)
 
+_JIRA_ISSUE_SEG_RE = re.compile(r"^/rest/api/3/issue/([^/?#]+)")
+
+def _jira_path_ok(path: str) -> str:
+    """RELEASE-C M-1: every Jira call checks its path here. Issue keys come from stored item data and go straight
+    into URLs at about twenty places; a stored "key" such as FRAZ-1/../../user or FRAZ-1?x= could otherwise steer
+    the request to another endpoint. The segment after /issue/ must be a real key, a numeric id or createmeta."""
+    p = str(path or "")
+    if ".." in p or "\\" in p or "#" in p or p.count("?") > 1 or not p.startswith("/rest/"):
+        raise HTTPException(400, "Not a valid Jira request")
+    m = _JIRA_ISSUE_SEG_RE.match(p)
+    if m:
+        seg = m.group(1)
+        if seg != "createmeta" and not seg.isdigit() and not _JIRA_KEY_RE.match(seg.upper()):
+            raise HTTPException(400, f"Not a Jira issue key: {seg[:40]!r}")
+    return p
+
 def _jira_req(method: str, path: str, payload: dict = None, timeout: int = 10):
     """Make a Jira REST API call. Raises HTTPException on failure."""
-    url = f"{JIRA_BASE}{path}"
+    url = f"{JIRA_BASE}{_jira_path_ok(path)}"
     data = json.dumps(payload).encode() if payload else None
     headers = {"Authorization": _jira_auth_header(), "Accept": "application/json"}
     if data:
@@ -11159,6 +11391,7 @@ def _jira_req(method: str, path: str, payload: dict = None, timeout: int = 10):
         raise HTTPException(503, str(e.reason))
 
 def _jira_req_multipart(path: str, filename: str, content_type: str, data: bytes, timeout: int = 60):
+    _jira_path_ok(path)   # RELEASE-C M-1
     """POST one file to a Jira multipart/form-data endpoint (issue attachments). _jira_req is
     JSON-only, so build the body by hand (stdlib). Returns the parsed JSON (a list of created
     attachment objects). Raises HTTPException(status, body) on HTTPError so the caller can derive
@@ -12154,7 +12387,9 @@ def list_jira_projects(auth: dict = Depends(require_role("admin"))):
     if not jira_configured(): raise HTTPException(400, "Jira not configured")
     try:
         data = _jira_req("GET", "/rest/api/3/project/search?maxResults=100")
-        return [{"key": p["key"], "name": p["name"]} for p in data.get("values", [])]
+        # RELEASE-C M-1: only the projects the operator allows this Org (the rest of the Jira site stays hidden).
+        return [{"key": p["key"], "name": p["name"]} for p in data.get("values", [])
+                if _jira_project_allowed(auth["team"], p.get("key"))]
     except HTTPException: raise
     except Exception as e: raise HTTPException(502, str(e))
 
@@ -13431,6 +13666,16 @@ def _comment_has_content(html_body: str) -> bool:
         return True
     return bool(re.search(r"<img\b", html_body, re.I))
 
+_TODO_TITLE_MAX = 1000     # RELEASE-C M-5
+_COMMENT_MAX = 4_000_000   # RELEASE-C M-5: the largest real comment (6 pasted images) is 2.4 MB
+
+def _comment_size_ok(text) -> None:
+    if text is not None and not isinstance(text, str):
+        raise HTTPException(422, "A comment must be text")
+    if text and len(text) > _COMMENT_MAX:
+        raise HTTPException(422, f"This comment is too large ({len(text) // 1_000_000} MB; the limit is 4 MB). "
+                                 "Attach large images as files instead.")
+
 @app.post("/api/comments")
 def add_comment(body: dict = Body(...), auth: dict = Depends(require_role("admin", "editor", "contributor", "viewer"))):
     # VIEWER-COMMENT-1: viewers may CREATE comments (the least destructive write - additive,
@@ -13441,6 +13686,7 @@ def add_comment(body: dict = Body(...), auth: dict = Depends(require_role("admin
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     item_id = body.get("item_id")
     author  = auth["username"]   # comment author is always the authenticated poster (no client override)
+    _comment_size_ok(body.get("body", ""))   # RELEASE-C M-5
     # Stage 4: single-level threads. Normalize parent_id to the thread ROOT - if the
     # target is itself a reply, attach to its parent; ignore a parent on another item or
     # a missing one (→ top-level). Guarantees at most one level regardless of client.
@@ -13541,6 +13787,7 @@ def edit_comment(cid: int, body: dict = Body(...),
     Body is stored verbatim (the client sanitizes on save, exactly as add_comment does)."""
     team = auth["team"]
     new_body = body.get("body") or ""
+    _comment_size_ok(new_body)   # RELEASE-C M-5
     # Empty is NOT a delete (deletion is out of scope) - reject a blank save.
     if not _comment_has_content(new_body):
         raise HTTPException(422, "Comment cannot be empty")
@@ -13724,7 +13971,7 @@ def _jira_assignable_users(team) -> list:
     with db(team) as c:
         prow = c.execute("SELECT value FROM config WHERE key='jiraProjectMapping'").fetchone()
     proj_map = json.loads(prow["value"]) if prow else {}
-    proj_keys = sorted({v for v in proj_map.values() if v})   # mapped Jira projects only (Fraznet -> FRAZ)
+    proj_keys = sorted({v for v in proj_map.values() if v and _jira_project_allowed(team, v)})   # mapped + allowed (RELEASE-C M-1)
     seen, jira_users = set(), []
     for pk in proj_keys:
         try:
@@ -13914,7 +14161,7 @@ def _jira_compute_candidates(team: str):
         pull_types = _cfg("jiraPullTypes", [])
         proj_map   = _cfg("jiraProjectMapping", {})
         board_id   = _cfg("jiraSprintBoardId", "") or ""     # JIRA-SPRINT-FILL: unset -> inert (type-only)
-    project_keys = sorted({v for v in proj_map.values() if v})   # mapped Jira projects only (Fraznet -> FRAZ)
+    project_keys = sorted({v for v in proj_map.values() if v and _jira_project_allowed(team, v)})   # mapped + allowed (RELEASE-C M-1)
     if not floor:
         return {"ready": False, "reason": "floor not set"}
     if not pull_types:
@@ -15692,7 +15939,8 @@ def commit_planning_session(session_id: str, body: dict = Body(...),
         p["deferred"]     = True
         p["deferReason"]  = item.get("reason", "")
         p["deferNote"]    = item.get("note", "")
-        p["deferRevisit"] = item.get("revisit", "")
+        _rv = item.get("revisit", "")   # RELEASE-C H-6: printed by the page, so only a date is kept
+        p["deferRevisit"] = _rv if isinstance(_rv, str) and _ISO_DAY_RE.match(_rv) else ""
         p["start"] = p["revised"] = p["expected"] = p["releaseDate"] = p["delay"] = ""
         to_save[item_id] = {**p, "id": item_id}
         changes.append({"item_id": item_id, "name": p.get("name",""),

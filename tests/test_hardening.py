@@ -120,6 +120,12 @@ def test_update_project_cannot_forge_server_owned_fields(client, team, admin_hea
                           headers=admin_headers)
     assert created.status_code == 200, created.text
     pid = created.json()["id"]
+    # RELEASE-C M-4: create no longer takes them either; the creator is the reporter.
+    with server.db(team) as c:
+        p = server._get_item_blob(c, pid)
+        assert p["reporter"] == "admin" and not p.get("reporterEmail") and p.get("source") != "portal"
+        p.update(reporter="Pat", reporterEmail="real@x.com", source="portal")
+        server._save_project(c, pid, p)
     r = client.put(f"/api/projects/{pid}",
                    json={"name": "Owned edited", "reporterEmail": "attacker@evil.com",
                          "source": "internal", "sprintHistory": [{"x": 1}],

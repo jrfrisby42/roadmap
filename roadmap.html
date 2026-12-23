@@ -4248,6 +4248,11 @@ function priorityDot(val){
 function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 function stripHtml(s){ return String(s||'').replace(/<[^>]*>/g,'').replace(/&nbsp;/g,' ').replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').trim(); }
 function escA(s){ return String(s||'').replace(/"/g,'&quot;'); }
+// RELEASE-C H-6: a value going INSIDE a quoted JS string in an inline handler (onclick="f('...')"). The browser
+// decodes HTML entities before the script runs, so esc()/escA() alone don't stop a ' breaking out: escape for
+// the JS string first, then for the attribute.
+function jsA(s){ return String(s==null?'':s).replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/\r?\n/g,'\\n')
+  .replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 // ── IT/Ops SLA (Stage A) ─────────────────────────────────────────────────────────
 // Per-priority resolution target (CALENDAR hours from createdAt). Returns null when SLA is off /
 // inapplicable (no createdAt, no priority target, terminal-without-completedAt), else an object:
@@ -6126,7 +6131,7 @@ function render(){
 
         const statusStyle = statusOverridden ? 'font-style:italic;background:rgba(232,160,0,0.15);color:#a06800;border:1px solid rgba(232,160,0,0.3)' : '';
         const statusTitle = statusOverridden ? ` title="Actual: ${escA(p.status)} - in testing period"` : '';
-        const statusText = statusOverridden ? `<span style="color:var(--accent2)">⚠</span> ${displayStatus} <span style="color:var(--accent2)">⚠</span>` : displayStatus;
+        const statusText = statusOverridden ? `<span style="color:var(--accent2)">⚠</span> ${esc(displayStatus)} <span style="color:var(--accent2)">⚠</span>` : esc(displayStatus);   // RELEASE-C H-6
 
         const _pl = (_projOnly && !depth && !_owRowItem) ? _pulseHtml(p) : null;   // GANTT-WORK-1
         const _bc = _baseCmp(p, parseD(p.revised || p.due), isTerminalStatus(p.status) ? itemFinishDate(p) : null, depth);   // GANTT-BASELINE-1
@@ -6134,7 +6139,7 @@ function render(){
         lRows += `<div class="left-row${isEffectivelyHidden(p)?' hidden-row':''}${isChild?' child-row':''}" data-id="${p.id}"${_indent}>
           ${(_pl && _pl.sub) ? `<span class="proj-name pn-2" title="${escA(p.name)}"><span class="pn-main">${_nm}</span>${_pl.sub}</span>` : `<span class="proj-name" title="${escA(p.name)}">${_nm}</span>`}
           ${priorityDot(p.priority)}
-          <span class="sbadge ${statusOverridden ? '' : statusCls(displayStatus)}" style="${statusStyle}"${statusTitle}>${statusText}</span>
+          <span class="sbadge ${statusOverridden ? '' : escA(statusCls(displayStatus))}" style="${statusStyle}"${statusTitle}>${statusText}</span>
           <span class="${schedClass}">${schedStr}${codeCompleteStr}</span>
           ${caretBtn}
         </div>`;
@@ -13126,7 +13131,7 @@ function renderAcOpen(){
     // nav interceptor's target=_blank exemption opens a browser tab and navigates in-app in the installed
     // PWA (no tabs there - the correct trade). stopPropagation is defensive: rows have no click handler today.
     const openLink = a.item_id
-      ? `<a href="${_frzItemPageUrl(a.item_id)}" target="_blank" rel="noopener" title="Open item in a new tab" aria-label="Open item in a new tab" onclick="event.stopPropagation()" style="display:inline-flex;align-items:center;justify-content:center;color:var(--muted);text-decoration:none;padding:2px;line-height:0"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg></a>`
+      ? `<a href="${_frzItemPageUrl(parseInt(a.item_id,10)||0)}" target="_blank" rel="noopener" title="Open item in a new tab" aria-label="Open item in a new tab" onclick="event.stopPropagation()" style="display:inline-flex;align-items:center;justify-content:center;color:var(--muted);text-decoration:none;padding:2px;line-height:0"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg></a>`
       : '';
 
     // For system-generated At Risk cards: recalculate projected end live from current item state
@@ -16203,12 +16208,12 @@ function renderResolveDropdown(a){
     if(isEditor){
       actions = [
         {label:'Mark Accepted Risk', fn:`acceptRisk(${a.id})`},
-        {label:'Flag Item',          fn:`openFlagIssue(${a.item_id})`},
+        {label:'Flag Item',          fn:`openFlagIssue(${parseInt(a.item_id,10)||0})`},
       ];
     } else {
       actions = [
         {label:'Mark Accepted Risk', fn:`acceptRisk(${a.id})`},
-        {label:'Flag Item',          fn:`openFlagIssue(${a.item_id})`},
+        {label:'Flag Item',          fn:`openFlagIssue(${parseInt(a.item_id,10)||0})`},
         {label:'Update Expected Date', fn:`inlineUpdateExpected(${a.id})`},
         {label:'Extend Due Date', fn:`inlineDueDateChange(${a.id})`},
         {label:'Change Team', fn:`inlineChangeOwner(${a.id})`},
@@ -17336,7 +17341,7 @@ function planningCard(p, rank, isDeferred, isApproved=false, isSprint=false, isA
 
   const deferInfo = draft?.deferReason ? `<div style="font-size:10px;color:#c06000;margin-top:4px">
     Deferred: ${esc(stripHtml(draft.deferReason))}${draft.deferNote?' - '+esc(stripHtml(draft.deferNote)):''}
-    ${draft.deferRevisit?`<span style="color:var(--muted)"> · revisit ${draft.deferRevisit}</span>`:''}
+    ${draft.deferRevisit?`<span style="color:var(--muted)"> · revisit ${esc(draft.deferRevisit)}</span>`:''}
   </div>` : '';
   const sessionBadge = (hasSession && changed) ? `<span style="font-size:9px;background:rgba(0,89,169,0.12);color:var(--accent);padding:1px 5px;border-radius:5px;flex-shrink:0">modified</span>` : '';
   const rankBadge = rank ? `<span style="font-size:10px;font-weight:900;color:var(--muted);width:22px;text-align:center;flex-shrink:0">#${rank}</span>` : '';
@@ -20332,7 +20337,7 @@ function renderItemPage(p){
     ipEditField('assignee',   'Assignee',     esc(p.assignee ? displayName(p.assignee) : ''), 'select'),
     ipEditField('type',       'Type',         p.type ? esc(p.type)+jiraLockIc : '',   'select', {readonly:termRO || jiraLocked}),
     ipEditField('priority',   'Priority',     p.priority ? `<span style="background:${PRIO_COLORS[p.priority]}22;color:${PRIO_COLORS[p.priority]};padding:1px 8px;border-radius:10px;font-size:11px;font-weight:700">${esc(PRIO_LABELS[p.priority])}</span>` : '', 'select'),   // pill treatment: reuse the production priority badge from List view (canonical) - same PRIO_COLORS, unmodified
-    ipEditField('storyPoints',metricLabel, (p.storyPoints==null||p.storyPoints==='') ? '' : String(p.storyPoints), 'number'),   // METRIC-LABEL-1: team label
+    ipEditField('storyPoints',metricLabel, (p.storyPoints==null||p.storyPoints==='') ? '' : esc(String(p.storyPoints)), 'number'),   // RELEASE-C H-6: escaped   // METRIC-LABEL-1: team label
     _sprintFieldOn() ? ipField('Sprint', p.sprintId ? esc(p.sprintId) : '', {always:true}) : '',   // FIELDS-2: gated on team-has-sprints + Planning enabled
     ipField('Key', p.itemKey ? `<span style="font-family:monospace">${esc(p.itemKey)}</span>` : '-', {bold:true}),
     ipEditField('product',    'Space',         p.product ? esc(p.product)+jiraLockIc : '', 'select', {readonly:termRO || jiraLocked}),
@@ -20546,7 +20551,7 @@ function renderItemPage(p){
       p.deferred ? `<div style="padding:8px 10px;background:var(--caution-bg);border-radius:6px;border:1px solid #e8a000">
         <div style="font-size:10px;font-weight:700;color:#c06000;margin-bottom:4px">DEFERRED</div>
         <div style="font-size:12px;color:var(--text)">${esc(stripHtml(p.deferReason||''))}${p.deferNote?' - '+esc(stripHtml(p.deferNote)):''}</div>
-        ${p.deferRevisit?`<div style="font-size:11px;color:var(--muted);margin-top:3px">Revisit: ${p.deferRevisit}</div>`:''}
+        ${p.deferRevisit?`<div style="font-size:11px;color:var(--muted);margin-top:3px">Revisit: ${esc(p.deferRevisit)}</div>`:''}
       </div>` : '',
       // UI-POLISH-1: label-above-control, matching Recurrence + Item ID, so the card has one
       // rhythm. The button is the toggle and shows current state; the label says what it controls
@@ -21907,7 +21912,7 @@ function renderJiraIssueCard(d, canEdit){
         Open in Jira
       </a>
       ${updatedHtml}
-      ${canEdit?`<button onclick="unlinkJiraFromItemPage('${escA(esc(d.key))}')" style="font-size:10px;color:var(--accent2);background:none;border:none;cursor:pointer;font-family:'Lato',sans-serif;font-weight:700;margin-left:auto">Unlink</button>`:''}
+      ${canEdit?`<button onclick="unlinkJiraFromItemPage('${jsA(d.key)}')" style="font-size:10px;color:var(--accent2);background:none;border:none;cursor:pointer;font-family:'Lato',sans-serif;font-weight:700;margin-left:auto">Unlink</button>`:''}
     </div>
   </div>`;
 }
@@ -21979,7 +21984,7 @@ function renderItemPageFeatureFlags(p){
   const pills = allFlags.map(f => flagPill(f, {
     fromJira: jiraFlags.has(f), size:'md',
     showDelete: canEdit && !jiraFlags.has(f),       // manual flags removable; Jira-sourced are managed by sync
-    onDelete: `ipRemoveFeatureFlag('${escA(f)}')`
+    onDelete: `ipRemoveFeatureFlag('${jsA(f)}')`
   }));
   const addCtl = canEdit ? `
     <button onclick="ipShowAddFlag()" style="display:inline-flex;align-items:center;background:none;border:1px dashed var(--border);color:var(--accent);padding:3px 9px;border-radius:10px;font-size:12px;font-weight:700;cursor:pointer;font-family:'Lato',sans-serif">+ Add</button>
@@ -25222,7 +25227,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
       var countTxt=n?(done+'/'+n+' bug'+(n===1?'':'s')):zero;
       var link=(sp.state==='Completed')
         ? '<button class="frz-mo-link" onclick="event.stopPropagation();event.preventDefault();window._frzGotoSprints&&window._frzGotoSprints()">Sprints tab →</button>'
-        : '<button class="frz-mo-link" onclick="event.stopPropagation();event.preventDefault();window._viewDutyOnBoard&&window._viewDutyOnBoard(\''+escA(sp.id)+'\')">View on board →</button>';
+        : '<button class="frz-mo-link" onclick="event.stopPropagation();event.preventDefault();window._viewDutyOnBoard&&window._viewDutyOnBoard(\''+_call('jsA',sp.id)+'\')">View on board →</button>';
       var itemsHtml = n ? list.map(function(x){
         var oc = x.outcome==='carried-over' ? ' <span class="frz-mo-oc">→ carried over</span>' : (x.outcome==='completed' ? ' <span class="frz-mo-oc frz-mo-oc-done">✓ completed</span>' : '');
         var stpill = x.status ? '<span class="'+(_call('statusCls',x.status)||'')+'" style="padding:0 7px;border-radius:9px;font-size:10px;font-weight:700">'+esc(x.status)+'</span>' : '';
@@ -37625,7 +37630,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
       dueSection='<div class="frz-notif-seclbl">To-dos due ('+dues.length+')</div>'+dues.slice(0,_DUE_CAP).map(function(t){
         var over=_frzDaysOverdue(t.due_date)>0;
         return '<div class="frz-notif-due">'+
-          '<button type="button" class="frz-notif-due-open" data-tdid="'+t.id+'" data-tditem="'+(t.item_id||'')+'">'+
+          '<button type="button" class="frz-notif-due-open" data-tdid="'+t.id+'" data-tditem="'+(parseInt(t.item_id,10)||'')+'">'+
             '<span class="frz-notif-msg">'+(t.item_key?'<span class="frz-notif-due-key">'+esc(t.item_key)+'</span> ':'')+esc(t.title)+'</span>'+
             '<span class="frz-notif-meta'+(over?' frz-notif-due-over':'')+'">'+esc(_frzDueLabel(t.due_date))+' · '+esc(_frzFmtDue(t.due_date))+'</span>'+
           '</button>'+
@@ -37645,7 +37650,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
       actSection='<div class="frz-notif-seclbl">Activity Center ('+acts.length+')</div>'+_shown.map(function(a){
         var col=_frzFlagColor(a.activity_type);
         var who=[esc(a.owner||a.project||''), (a.created_ts?esc(fmtTSDate(a.created_ts)):'')].filter(Boolean).join(' · ');
-        return '<button class="frz-notif-row frz-notif-act" data-actitem="'+(a.item_id||'')+'">'+
+        return '<button class="frz-notif-row frz-notif-act" data-actitem="'+(parseInt(a.item_id,10)||'')+'">'+
           '<span class="frz-notif-msg"><span class="frz-notif-actdot" style="background:'+col+'"></span>'+esc(a.item_name||('Item #'+(a.item_id||'')))+' - '+esc(a.activity_type||'Activity')+'</span>'+
           '<span class="frz-notif-meta">'+who+'</span>'+
         '</button>';
@@ -37681,7 +37686,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
       // span (role=button) inside a position:relative wrap - a nested <button> is invalid HTML. The × is on
       // NOTIFICATION rows only, never activity rows (a work signal is not the caller's to delete from a bell).
       return '<div class="frz-notif-rowwrap">'+
-        '<button class="frz-notif-row'+(n.read?'':' is-unread')+(hasSnooze?' frz-notif-has-snooze':'')+'" data-nid="'+n.id+'" data-nitem="'+(n.item_id||'')+'" data-ntype="'+escA(n.type||'')+'">'+
+        '<button class="frz-notif-row'+(n.read?'':' is-unread')+(hasSnooze?' frz-notif-has-snooze':'')+'" data-nid="'+n.id+'" data-nitem="'+(parseInt(n.item_id,10)||'')+'" data-ntype="'+escA(n.type||'')+'">'+
           '<span class="frz-notif-msg">'+esc(_notifMsg(n))+'</span>'+
           '<span class="frz-notif-meta">'+meta+'</span>'+
         '</button>'+
@@ -37824,7 +37829,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
     // the item page's _itemPageId - so the item-page path is byte-identical and the modal/panel now work too.
     try {
       var p = item || (function(){ var id=_val('_itemPageId'); return (_val('projects',[])||[]).filter(function(x){return x.id===id;})[0]; })();
-      if(p && (p.source==='portal' || p.source==='email') && p.reporterEmail && 'reporter'.indexOf(prefix)===0 && out.indexOf('reporter')<0){   // REPORTER-EDIT-1: emailed-in tickets too
+      if(p && !_val('isViewer', false) && (p.source==='portal' || p.source==='email') && p.reporterEmail && 'reporter'.indexOf(prefix)===0 && out.indexOf('reporter')<0){   // RELEASE-C: not for viewers   // REPORTER-EDIT-1: emailed-in tickets too
         out.unshift('reporter'); out=out.slice(0,8);
       }
     } catch(e){}

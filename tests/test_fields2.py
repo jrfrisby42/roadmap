@@ -9,6 +9,14 @@ Planning-off gate) is frontend-only and verified in the browser.
 import json
 
 import server
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _listed_statuses(team, allow_statuses):
+    # RELEASE-C: the statuses these tests use must be in the Org's list (the server refuses any other).
+    allow_statuses(team, "New", "Done", "Blocked", "Resolved", "Closed")
+
 
 
 def _mk(client, headers, **f):

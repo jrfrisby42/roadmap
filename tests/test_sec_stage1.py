@@ -20,6 +20,13 @@ import server
 
 
 @pytest.fixture(autouse=True)
+def _listed_statuses(team, allow_statuses):
+    # RELEASE-C: the statuses these tests use must be in the Org's list (the server refuses any other).
+    allow_statuses(team, "New", "Done", "Blocked", "Resolved", "Closed")
+
+
+
+@pytest.fixture(autouse=True)
 def _real_users(team):
     """The users these tests act as, with their REAL stored roles, before any token is minted."""
     for uname, role in (("editor1", "editor"), ("viewer1", "viewer"), ("contrib1", "contributor")):

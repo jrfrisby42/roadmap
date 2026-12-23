@@ -4,6 +4,13 @@ import pytest
 import server
 
 
+@pytest.fixture(autouse=True)
+def _listed_statuses(team, allow_statuses):
+    # RELEASE-C: the statuses these tests use must be in the Org's list (the server refuses any other).
+    allow_statuses(team, "New", "Done", "Blocked", "Resolved", "Closed")
+
+
+
 # ── round_up_to_quarter (pure helper) ─────────────────────────────────────────
 @pytest.mark.parametrize("raw,expected", [
     (1.0, 1.0),
@@ -102,7 +109,7 @@ def test_update_preserves_omitted_fields(client, team, admin_headers):
     # / other fields the client didn't send survive the edit.
     created = _create(client, admin_headers,
                       assignee="Alice", sprintId="SPR-1", storyPoints=5,
-                      reporter="Bob", release="REL-9").json()
+                      release="REL-9").json()   # RELEASE-C M-4: create sets the reporter (the creator)
     pid = created["id"]
     # A partial edit that omits assignee/sprintId/storyPoints/reporter/release.
     r = client.put(f"/api/projects/{pid}",
@@ -113,7 +120,7 @@ def test_update_preserves_omitted_fields(client, team, admin_headers):
     assert body["assignee"] == "Alice"         # omitted fields preserved (was wiped pre-4.11.0)
     assert body["sprintId"] == "SPR-1"
     assert body["storyPoints"] == 5
-    assert body["reporter"] == "Bob"
+    assert body["reporter"] == "admin"
     assert body["release"] == "REL-9"
     # And it's durable in the stored blob, not just the response.
     with server.db(team) as c:

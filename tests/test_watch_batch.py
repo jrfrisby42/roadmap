@@ -13,6 +13,13 @@ import pytest
 import server
 
 
+@pytest.fixture(autouse=True)
+def _listed_statuses(team, allow_statuses):
+    # RELEASE-C: the statuses these tests use must be in the Org's list (the server refuses any other).
+    allow_statuses(team, "New", "Done", "Blocked", "Resolved", "Closed")
+
+
+
 def _hdr(team, user, role="editor"):
     return {"Authorization": f"Bearer {server.create_token(team, user, role)}", "X-Team": team}
 

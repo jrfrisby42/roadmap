@@ -4,6 +4,14 @@
 statusIsReleased. Seeds empty (= feature off). Behavior bindings are Stage B.
 """
 import server
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _listed_statuses(team, allow_statuses):
+    # RELEASE-C: the statuses these tests use must be in the Org's list (the server refuses any other).
+    allow_statuses(team, "New", "Done", "Blocked", "Resolved", "Closed")
+
 
 
 def _cfg(client, headers, key):
