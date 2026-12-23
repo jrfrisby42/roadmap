@@ -13328,14 +13328,22 @@ def transition_jira_issue(key: str, body: dict = Body(...),
 # ── Jira → Roadmap status sync (forward-only, change-gated) ───────────────────
 _JIRA_SYNC_STAMP_HOURS = 6
 
+def _jira_sync_cmp(p: dict) -> dict:
+    """The item minus the per-pass stamps: its own jiraLastSync and each cached issue's syncedAt (set on every
+    fetch, read by nothing). Comparing with them in rewrote every re-fetched item on every run (6.62.94)."""
+    out = {k: v for k, v in p.items() if k != "jiraLastSync"}
+    if isinstance(out.get("jiraCache"), dict):
+        out["jiraCache"] = {k: ({kk: vv for kk, vv in v.items() if kk != "syncedAt"} if isinstance(v, dict) else v)
+                            for k, v in out["jiraCache"].items()}
+    return out
+
 def _jira_sync_write_needed(stored_text: str, current: dict) -> bool:
     """RELEASE-E N-13: True when a Jira sync pass changed anything worth writing (see jira_pull_sync)."""
     try:
         stored = json.loads(stored_text)
     except Exception:
         return True
-    if {k: v for k, v in stored.items() if k != "jiraLastSync"} != \
-            {k: v for k, v in current.items() if k != "jiraLastSync"}:
+    if _jira_sync_cmp(stored) != _jira_sync_cmp(current):
         return True
     try:
         last = datetime.fromisoformat(str(stored.get("jiraLastSync") or "").replace(" UTC", "").replace("Z", "+00:00"))
