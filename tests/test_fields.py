@@ -11,6 +11,14 @@ The hidden-when-empty rule across the six UI surfaces is frontend-only (verified
 import json
 
 import server
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _listed_statuses(team, allow_statuses):
+    # RELEASE-C: the statuses these tests use must be in the Org's list (the server refuses any other).
+    allow_statuses(team, "New", "Done", "Blocked", "Resolved", "Closed")
+
 
 
 def _headers(team, username="admin", role="admin"):

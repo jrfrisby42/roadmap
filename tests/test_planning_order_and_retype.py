@@ -6,6 +6,14 @@ import json
 import pathlib
 
 import server
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _listed_statuses(team, allow_statuses):
+    # RELEASE-C: the statuses these tests use must be in the Org's list (the server refuses any other).
+    allow_statuses(team, "New", "Done", "Blocked", "Resolved", "Closed")
+
 
 HTML = (pathlib.Path(__file__).resolve().parent.parent / "roadmap.html").read_text(encoding="utf-8", errors="replace")
 

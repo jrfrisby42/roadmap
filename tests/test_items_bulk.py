@@ -1,6 +1,14 @@
 """Phase 1d-ii (bulk): POST /api/items/bulk — patch whitelisted fields across
 many items at once."""
 import server
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _listed_statuses(team, allow_statuses):
+    # RELEASE-C: the statuses these tests use must be in the Org's list (the server refuses any other).
+    allow_statuses(team, "New", "Done", "Blocked", "Resolved", "Closed")
+
 
 
 def _mk(client, headers, **fields):

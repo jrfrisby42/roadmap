@@ -211,5 +211,5 @@ def test_multipart_defaults_octet_stream(monkeypatch):
         return _Resp()
     monkeypatch.setattr(server, "urlopen", fake_urlopen)
     monkeypatch.setattr(server, "_jira_auth_header", lambda: "Basic xyz")
-    server._jira_req_multipart("/x", "f.bin", "", b"DATA")
+    server._jira_req_multipart("/rest/api/3/issue/FRAZ-1/attachments", "f.bin", "", b"DATA")
     assert b'Content-Type: application/octet-stream' in captured["req"].data

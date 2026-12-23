@@ -12,6 +12,13 @@ import pathlib
 import server
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _listed_statuses(team, allow_statuses):
+    # RELEASE-C: the statuses these tests use must be in the Org's list (the server refuses any other).
+    allow_statuses(team, "New", "Done", "Blocked", "Resolved", "Closed")
+
+
 pytestmark = pytest.mark.usefixtures("jira_mapped")   # SEC-STAGE1 S5: links must be in a mapped Jira project
 
 
@@ -123,7 +130,11 @@ def test_same_email_does_not_resend_and_unchanged_is_a_no_op(client, team, admin
 
 def test_portal_item_keeps_its_source(client, team, admin_headers):
     _users(team)
-    pid = _create(client, admin_headers, reporter="Jo", reporterEmail="jo@example.com", source="portal").json()["id"]
+    pid = _create(client, admin_headers).json()["id"]
+    with server.db(team) as c:   # RELEASE-C M-4: create no longer takes these; a portal ticket gets them from the portal
+        p = server._get_item_blob(c, pid)
+        p.update(reporter="Jo", reporterEmail="jo@example.com", source="portal")
+        server._save_project(c, pid, p)
     client.put(f"/api/items/{pid}/reporter", json={"reporter": "Joanne", "email": "joanne@example.com", "notify": False}, headers=admin_headers)
     assert _stored(team, pid)["source"] == "portal"
     client.put(f"/api/items/{pid}/reporter", json={"reporter": "amy"}, headers=admin_headers)

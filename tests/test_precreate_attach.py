@@ -18,6 +18,14 @@ import re
 import pathlib
 
 import server
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _listed_statuses(team, allow_statuses):
+    # RELEASE-C: the statuses these tests use must be in the Org's list (the server refuses any other).
+    allow_statuses(team, "New", "Done", "Blocked", "Resolved", "Closed")
+
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SERVER = ROOT / "server.py"

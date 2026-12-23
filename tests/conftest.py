@@ -25,6 +25,9 @@ os.environ["TOKEN_SECRET"] = "test-secret-do-not-use-in-prod"
 # Neutralise Jira so no test can make a network call.
 os.environ["JIRA_EMAIL"] = ""
 os.environ["JIRA_API_TOKEN"] = ""
+# RELEASE-C M-1: the operator's per-Org Jira project list. Test Orgs have random names, so allow every Org every
+# project here; tests of the list itself set server.JIRA_ORG_PROJECTS.
+os.environ["JIRA_ORG_PROJECTS"] = "*:*"
 # RELEASE-A (review P-3): no test may reach Amazon SES or S3. MAIL_FROM used to default to a real address, so
 # a test that did not stub mail could send through this machine's AWS sign-in. With no From address
 # mail_configured() is False, and with no AWS credentials any boto3 call fails before it leaves the machine.
@@ -177,3 +180,17 @@ def contributor_headers(team):
     # Contributor "contrib1"; scope is assignee==contrib1 OR item.dev==their ownerFilter.
     # Tests that need pod scope seed the users config with contrib1's ownerFilter.
     return _headers(team, "contrib1", "contributor")
+
+
+@pytest.fixture
+def allow_statuses():
+    """RELEASE-C (code review 2026-12-22 H-6): the server refuses a status that is not in the Org's list. Tests that
+    switch on status flags (Blocked, Done...) or use "New" without listing the status add it with this."""
+    def _add(team, *names):
+        with server.db(team) as c:
+            row = c.execute("SELECT value FROM config WHERE key='statuses'").fetchone()
+            sts = _json.loads(row["value"]) if row else []
+            sts += [n for n in names if n not in sts]
+            c.execute("INSERT INTO config(key,value) VALUES('statuses',?) "
+                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (_json.dumps(sts),))
+    return _add

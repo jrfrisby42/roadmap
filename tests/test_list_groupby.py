@@ -6,6 +6,14 @@ aggregate must reuse the SAME where as the row query, so counts can never disagr
 group shows. These cover the server half; the grouped render is frontend JS (no pytest harness).
 """
 import server
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _listed_statuses(team, allow_statuses):
+    # RELEASE-C: the statuses these tests use must be in the Org's list (the server refuses any other).
+    allow_statuses(team, "New", "Done", "Blocked", "Resolved", "Closed")
+
 
 
 def _mk(client, headers, **fields):
