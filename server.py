@@ -12463,6 +12463,10 @@ def _dispatch_service_events(team: str, pid: int, role_for_client: str = _ASSETH
                                "serviceType": service_type, "correlationId": e.correlation_id}
             log.warning(f"[AssetHub] service-event send failed item={pid} asset={pubid} "
                         f"code={e.code} status={e.status} corr={e.correlation_id}")
+        except Exception as e:   # RELEASE-F: anything else is recorded too - a background send never throws
+            outcomes[pubid] = {"state": "failed", "code": "error", "at": now, "actorEmailSent": bool(actor_email),
+                               "serviceType": service_type}
+            log.warning(f"[AssetHub] service-event send error item={pid} asset={pubid}: {e}")
     if not outcomes:
         return
     # Persist: re-read + merge ONLY assetServiceSync so a concurrent edit landing during the send is
