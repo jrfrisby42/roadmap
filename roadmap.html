@@ -3210,6 +3210,10 @@ const API = {
       throw new Error(_detail || 'Session expired. Please log in again.');
     }
     if(r.status === 403){
+      // RELEASE-E N-6: a 403 that is not the role gate carries its own reason (a Jira project not enabled for
+      // this Organization, a locked item...) - show it instead of "requires a higher role".
+      let _d403=null; try { _d403 = (await r.json()).detail; } catch(_){}
+      if(typeof _d403 === 'string' && _d403.trim() && !/^Requires role/.test(_d403)) throw new Error(_d403);
       throw new Error('Permission denied. This action requires a higher role.');
     }
     // 409 is a CONFLICT, but of several kinds - NOT always optimistic concurrency. Only update_project's
@@ -3256,12 +3260,34 @@ const API = {
     }
     return out;
   },
+  // RELEASE-E N-2: the base and the page's own copy move together. A successful item save's reply goes into the
+  // `projects` entry here, in one place: a caller that kept its stale copy used to send those stale fields on its
+  // NEXT save (they differed from the base the reply had moved), reverting other people's edits.
+  _adopt(res){
+    if(!res || typeof res !== 'object' || res.id == null) return;
+    let list; try { list = projects; } catch(e){ return; }   // before the first script's globals exist
+    const cur = Array.isArray(list) ? list.find(x => x && Number(x.id) === Number(res.id)) : null;
+    if(cur && cur !== res) Object.assign(cur, res);
+  },
+  // RELEASE-E N-17: the List bulk edit (and Create release on Shipped) changes items in the page; move their base
+  // for the fields it set, or a later save that puts a field back (unlink a release) compares equal and is dropped.
+  _afterBulk(res){
+    if(!res || !res.updatedTs || !res.patch) return;
+    for(const pid in res.updatedTs){
+      const b = this._itemBase.get(Number(pid)); if(!b) continue;
+      for(const k in res.patch){ try { b[k] = JSON.stringify(res.patch[k]); } catch(e){} }
+      b.updated_ts = JSON.stringify(res.updatedTs[pid]);
+    }
+  },
   _afterRead(path, res){
     try {
       const p = String(path).split('?')[0];
       if(p === '/api/all' && res){
         (res.projects || []).forEach(it => this._baseRecord(it));
-        if(res.configVersions) Object.assign(this._cfgVer, res.configVersions);   // M-6
+        // RELEASE-E N-3: only boot() assigns the lists from /api/all (it takes every version itself). Other loads
+        // here replace only the items, so they may only fill in a version not known yet - adopting a newer one
+        // would let this tab's STALE list pass the check.
+        if(res.configVersions) for(const k in res.configVersions){ if(!(k in this._cfgVer)) this._cfgVer[k] = res.configVersions[k]; }
       } else if(/^\/api\/(projects|items)\/\d+$/.test(p)) this._baseRecord(res);
     } catch(e){}
   },
@@ -3286,7 +3312,10 @@ const API = {
   async post(path,body) {
     this._assertTeam(); const t=this._token();
     const res = await this._withRenew(t, ()=>fetch(path,{method:'POST',  headers:this._h(), body:JSON.stringify(body)}));
-    if(String(path).split('?')[0] === '/api/projects') this._baseRecord(res);   // RELEASE-D: a new item's first copy
+    const _pp = String(path).split('?')[0];
+    if(_pp === '/api/projects') this._baseRecord(res);   // RELEASE-D: a new item's first copy
+    else if(_pp === '/api/items/bulk') this._afterBulk(res);   // RELEASE-E N-17
+    if(res && typeof res === 'object' && res.configVersions && _pp !== '/api/all') Object.assign(this._cfgVer, res.configVersions);   // RELEASE-E N-4
     return res;
   },
   async put(path,body)  {
@@ -3296,7 +3325,7 @@ const API = {
     const ck = this._cfgKey(path);
     const run = ()=>this._withRenew(t, ()=>fetch(path,{method:'PUT', headers:this._h(ck && this._cfgVer[ck] ? {'X-Config-Base': this._cfgVer[ck]} : {}),
                                                       body:JSON.stringify(body)}).then(r=>{ if(ck) this._noteCfgVer(ck, r); return r; }));
-    if(!ck){ const res = await run(); if(im) this._baseRecord(res); return res; }
+    if(!ck){ const res = await run(); if(im){ this._baseRecord(res); this._adopt(res); } return res; }   // RELEASE-E N-2
     const prev = this._cfgQueue[ck] || Promise.resolve();
     const p = prev.catch(()=>{}).then(run);
     this._cfgQueue[ck] = p;
@@ -22340,6 +22369,7 @@ async function boot(){
     ssoDomains   = Array.isArray(data.ssoDomains) ? data.ssoDomains.map(d => String(d).toLowerCase()) : [];   // SSO-COMPANY-1
     try { _syncNewUserMsOpt(); } catch(_e){}
     types        = data.types        || DEFAULT_TYPES;
+    if(data.configVersions) Object.assign(API._cfgVer, data.configVersions);   // RELEASE-E N-3: the lists were just assigned
     ownerCapacity         = data.ownerCapacity         || {};
     capacityMode          = data.capacityMode          || {};
     statusIsActive        = data.statusIsActive        || {};

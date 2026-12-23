@@ -285,10 +285,22 @@ sudo systemctl restart roadmap
 `/etc/caddy/Caddyfile`:
 
 ```
-roadmap.frazil.app {
+flow.frazil.app {
+    # Release C: the largest real request is a JSON import or a comment with pasted images (a few MB).
+    request_body {
+        max_size 10MB
+    }
+    encode zstd gzip          # Release E: the page is 2.8 MB raw, about 0.8 MB compressed
     reverse_proxy localhost:8000
+    import common             # shared security headers (HSTS, nosniff, frame options, referrer policy)
+}
+
+roadmap.frazil.app {
+    redir https://flow.frazil.app{uri} permanent
 }
 ```
+
+This is the shape, not a copy: the live file is the source of truth (back it up, `caddy validate`, then `systemctl reload caddy`).
 
 Caddy automatically obtains and renews the Let's Encrypt cert. Multiple apps on the same host get additional blocks pointing at additional ports:
 
@@ -336,7 +348,10 @@ Then add a Caddy block and `sudo systemctl reload caddy`.
 | `JIRA_EMAIL` | Account used as the Jira API identity |
 | `JIRA_API_TOKEN` | Generated at id.atlassian.com → Security → API tokens |
 | `TOKEN_SECRET` | 64-char hex used to sign auth tokens. Generate with `python3 -c "import secrets; print(secrets.token_hex(32))"`. |
-| `CORS_ORIGINS` | Comma-separated list of allowed origins. Set to `https://roadmap.frazil.app` in prod. |
+| `CORS_ORIGINS` | Comma-separated list of allowed origins. Set to `https://flow.frazil.app` in prod (roadmap + localhost also kept). |
+| `JIRA_ORG_PROJECTS` | **Required for Jira** (Release C). Which Jira projects each Organization may use: `org:PROJ,org:PROJ2`. Unset = no Organization can use Jira (mapping saves, issue cards and new links are refused); `*:*` = all (local work and tests). Prod: `development:FRAZ`. |
+| `SYS_STATUS_USERS` | Who sees Admin > System: `org:username` entries, comma-separated (Release B; a bare name matches nobody). |
+| `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY` | Cloudflare Turnstile for the public portal. Unset = no CAPTCHA on `/report` and the my-tickets request. |
 
 Changing `.env` requires a service restart.
 

@@ -695,8 +695,11 @@ def require_auth(authorization: Optional[str] = Header(None),
                 if auth.get("gen", 0) != cur_gen:
                     raise HTTPException(401, "Session ended. Please log in again.")
                 # The STORED role wins over the one baked into the token (a role change applies at once).
-                if urec.get("role") in _VALID_ROLES:
-                    role = urec["role"]
+                _stored_role = urec.get("role") or "viewer"
+                if _stored_role not in _VALID_ROLES:
+                    # RELEASE-E N-10: an unknown stored role ("Viewer") used to leave the token's old role in force
+                    raise HTTPException(401, "Your account's role is not valid. Ask an admin to set it again.")
+                role = _stored_role
             # SSO-COMPANY-1: a Microsoft-linked session goes back through Microsoft once a day (silent while their
             # Microsoft 365 sign-in is live), so someone disabled in Entra loses Flow within a day. The client
             # answers this exact detail by starting the silent re-check.
@@ -2109,12 +2112,21 @@ def _app_shell_response() -> HTMLResponse:
         return HTMLResponse(content=f.read(), headers={"X-Flow-Shell": "1",
                                                        "Content-Security-Policy-Report-Only": _CSP_POLICY})
 
+_CSP_DIRECTIVES = frozenset({
+    "default-src", "script-src", "script-src-elem", "script-src-attr", "style-src", "style-src-elem",
+    "style-src-attr", "img-src", "connect-src", "font-src", "frame-src", "child-src", "worker-src",
+    "media-src", "object-src", "manifest-src", "base-uri", "form-action", "frame-ancestors"})
+
 @app.post("/api/csp-report")
 async def csp_report(request: FRequest):
     """RELEASE-C M-14: browsers post what the report-only policy would have blocked. Public (browsers send no
     token); reads at most 16 KB; logs each (directive, blocked source) once per process, then only counts it.
     Read them with: sudo journalctl -u roadmap | grep "\\[CSP\\]" """
     from urllib.parse import urlsplit
+    try:   # RELEASE-E N-10: anonymous, so rate-limited per address (600 junk posts filled the seen-list)
+        _check_rate_limit("csp:" + (request.client.host if request.client else "unknown"))
+    except HTTPException:
+        return Response(status_code=204)
     data = b""
     async for chunk in request.stream():
         data += chunk
@@ -2123,10 +2135,13 @@ async def csp_report(request: FRequest):
     try:
         rep = json.loads(data or b"{}")
         rep = rep.get("csp-report", rep) if isinstance(rep, dict) else {}
-        directive = str(rep.get("effective-directive") or rep.get("violated-directive") or "?")[:60]
-        blocked = str(rep.get("blocked-uri") or "?")
+        _one = lambda v: re.sub(r"[\x00-\x1f\x7f]", " ", str(v))   # RELEASE-E N-10: no forged log lines
+        directive = _one(rep.get("effective-directive") or rep.get("violated-directive") or "?")[:60]
+        if directive.split(" ", 1)[0] not in _CSP_DIRECTIVES:
+            return Response(status_code=204)
+        blocked = _one(rep.get("blocked-uri") or "?")
         blocked = blocked.split("?", 1)[0][:120]
-        doc = urlsplit(str(rep.get("document-uri") or "")).path[-80:]
+        doc = _one(urlsplit(str(rep.get("document-uri") or "")).path)[-80:]
         key = (directive, blocked)
         if key not in _CSP_SEEN and len(_CSP_SEEN) < 500:
             _CSP_SEEN[key] = 1
@@ -2152,7 +2167,7 @@ def beta_redirect(request: FRequest, subpath: str = ""):
     # Phase 3: Flow lives at root now. Legacy /beta/* → 301 (permanent) to the same path
     # at root, query preserved. Was 302 during rollout; flipped to 301 once proven (root
     # is the permanent home) so clients/crawlers cache the redirect and canonicalize to root.
-    target = "/" + subpath
+    target = "/" + subpath.lstrip("/\\")   # RELEASE-E M-13: "/beta//evil.example" must not become "//evil.example"
     q = request.url.query
     if q:
         target += "?" + q
@@ -5062,7 +5077,8 @@ def seed_reasons(auth: dict = Depends(require_role("admin"))):
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (key, json.dumps(val))
             )
-    return {"ok": True, "changeReasons": DEFAULT_CHANGE_REASONS, "deferReasons": DEFAULT_DEFER_REASONS}
+    return {"ok": True, "changeReasons": DEFAULT_CHANGE_REASONS, "deferReasons": DEFAULT_DEFER_REASONS,
+            "configVersions": _cfg_versions(team, "changeReasons", "deferReasons")}   # RELEASE-E N-4
 
 # ── SYS-STATUS-1: admin System-status page (backup coverage first) ────────────
 # Read-only box observability. THE rule (SYS-STATUS-1 Part 0): show ONLY what the app process can
@@ -5683,6 +5699,7 @@ SERVER_OWNED_FIELDS = ("reporter", "reporterEmail", "source", "createdAt", "spri
                                                       # (POST/DELETE /api/items/{pid}/cc) so the generic item PUT
                                                       # cannot direct item content to addresses of a client's choosing
                        "resolvedBy",                  # RESOLVED-BY-1: set by the Jira sync or PUT .../resolved-by only
+                       "recurNext",                   # RELEASE-E N-5: the next cycle this recurring item spawned
                        "checklist")                   # CHECKLIST-1: tickable steps - endpoint-mediated (POST .../checklist/{sid}/check,
                                                       # PUT .../checklist) so a stale full-item save can never undo a tick
 
@@ -5765,6 +5782,7 @@ def _check_item_fields(team: str, body: dict, statuses, old: dict = None) -> Non
 RECURRENCE_SKIP_KEYS = {
     # instance-specific / per-cycle fields a new occurrence starts fresh (incl. itemKey, which
     # MUST be stripped: inheriting the parent's key trips the unique item_key index -> 500)
+    "recurNext",   # RELEASE-E N-5: per cycle - the new one has not spawned anything yet
     "id", "itemKey", "status", "delay", "revised", "expected", "releaseDate",
     "jiraTickets", "jiraCache", "jiraLastSync", "jiraLastKnownStatus",
     "jiraSyncSkipped", "jiraFeatureFlags", "revokedAt", "attachments",
@@ -6350,8 +6368,8 @@ def _bucket_item_owner(c, item: dict, old: dict = None, client_owner_explicit: b
     """Bucket an item (field 'dev' = owner pool) under its assignee's owner pod.
       - Fill a blank owner from the assignee's pod (create + update).
       - When the assignee CHANGES on an update, follow it: set the owner to the new
-        assignee's pod if that differs - unless the client explicitly set the owner in
-        the same save (an explicit pick wins over the follow).
+        assignee's pod if that differs - but only when the owner was the OLD assignee's pod
+        (RELEASE-E N-9), and never when the client set the owner in the same save.
     No-op when the assignee has no pod configured. Never blanks an owner.
     Returns True if item['dev'] was changed."""
     asg = (item.get("assignee") or "").strip()
@@ -6364,8 +6382,12 @@ def _bucket_item_owner(c, item: dict, old: dict = None, client_owner_explicit: b
     if not before:
         item["dev"] = pod
         return True
+    # RELEASE-E N-9 (J.R. 2026-12-23): follow only a Team that was tracking the OLD assignee (their Team). A Team set
+    # on purpose stays: a Support ticket handed to a developer stays Support, so it keeps counting for Support and
+    # for Resolved by.
     if (old is not None and (old.get("assignee") or "").strip() != asg
-            and before != pod and not client_owner_explicit):
+            and before != pod and not client_owner_explicit
+            and before == _pod_for_user(c, (old.get("assignee") or "").strip())):
         item["dev"] = pod
         return True
     return False
@@ -6412,9 +6434,13 @@ def create_project(body: dict, auth: dict = Depends(require_role("admin", "edito
     # unless the New Item form names one through reporterPick (validated below).
     for _k in ("reporter", "reporterEmail", "source", "createdAt", "completedAt", "firstResponseAt", "resolvedBy",
                "sprintHistory", "recurrence_parent", "hubspotId", "basis", "pausedSince",
-               "jiraLastKnownStatus", "jiraSyncSkipped", "jiraFeatureFlags"):
+               "jiraLastKnownStatus", "jiraSyncSkipped", "jiraFeatureFlags", "recurNext"):
         body.pop(_k, None)
     _check_item_fields(team, body, _cfg_val(team, "statuses", []) or [])
+    if auth.get("role") == "editor" and body.get("status") and \
+            (_cfg_val(team, "statusIsReleased", {}) or {}).get(body.get("status")):
+        # RELEASE-E L-8: the editor Released rule covers create too (update has enforced it since Stage 1)
+        raise HTTPException(403, f'Editors cannot set the status to "{body.get("status")}" - ask an admin to release it')
     _rep_pick = body.pop("reporterPick", None)
     _rep_notify = False
     if _rep_pick:
@@ -6642,8 +6668,11 @@ def update_project(pid: int, body: dict, background: BackgroundTasks = None,
         body["parallelResources"] = round_up_to_quarter(body["parallelResources"])
 
     # Validate: test period must be strictly less than time estimate
-    _test_wks = float(body.get("testWeeks") or 0)
-    _due_wks  = float(body.get("dueWeeks")  or 0)
+    try:   # RELEASE-E: a non-number was a 500 (create already answered 422)
+        _test_wks = float(body.get("testWeeks") or 0)
+        _due_wks  = float(body.get("dueWeeks")  or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(422, "testWeeks and dueWeeks must be numbers")
     if _test_wks > 0 and _due_wks > 0 and _test_wks >= _due_wks:
         raise HTTPException(422, f"Test period ({_test_wks}w) cannot equal or exceed the time estimate ({_due_wks}w)")
 
@@ -7477,6 +7506,14 @@ def _guard_users_write(team: str, body, caller: str, c=None):
     change. Returns (usernames whose password changed - their sessions were ended, {old: new} renames)."""
     if not isinstance(body, list):
         raise HTTPException(422, "users must be a list")
+    for _u in body:   # RELEASE-E N-10: a role or username the rest of the app can't read is refused
+        if not isinstance(_u, dict):
+            raise HTTPException(422, "each user must be an object")
+        _un = _u.get("username")
+        if not isinstance(_un, str) or not _un.strip() or len(_un) > 100 or re.search(r'[<>"\x00-\x1f]', _un):
+            raise HTTPException(422, "A username must be plain text (up to 100 characters)")
+        if (_u.get("role") or "viewer") not in _VALID_ROLES:
+            raise HTTPException(422, f'"{str(_u.get("role"))[:30]}" is not a role (use viewer, contributor, editor or admin)')
     pw_changed = []
     renamed = {}
     body_names = {u.get("username", "") for u in body if isinstance(u, dict)}
@@ -7624,6 +7661,11 @@ def _cfg_base_check(c, key: str, request) -> None:
         raise HTTPException(409, "Someone else changed this list since this page loaded it. "
                                  "Reload the page, then make your change again.")
 
+def _cfg_versions(team: str, *keys) -> dict:
+    """RELEASE-E N-4: the new versions a route that wrote these keys itself hands back, so the admin's next save of
+    the same list is not refused as "someone else changed it"."""
+    return {k: _cfg_current_ver(team, k) for k in keys if k not in _CFG_UNVERSIONED}
+
 def _cfg_ver_header(response, team: str, key: str) -> None:
     if response is not None and key not in _CFG_UNVERSIONED:
         response.headers["X-Config-Version"] = _cfg_current_ver(team, key)
@@ -7662,7 +7704,9 @@ def set_config(key: str, response: Response, body = Body(...), username: str = "
     if key == "jiraProjectMapping":   # RELEASE-C M-1: an admin maps only the Jira projects the operator allows
         if not isinstance(body, dict):
             raise HTTPException(422, "jiraProjectMapping must map each Space to a Jira project key")
-        _bad = sorted({str(v) for v in body.values() if v and not _jira_project_allowed(team, v)})
+        _stored_map = _cfg_val(team, "jiraProjectMapping", {}) or {}   # RELEASE-E N-6: only a CHANGED entry is checked
+        _bad = sorted({str(v) for k, v in body.items()
+                       if v and _stored_map.get(k) != v and not _jira_project_allowed(team, v)})
         if _bad:
             raise HTTPException(422, f"Jira project {', '.join(_bad)} is not enabled for this Organization. "
                                      "The Jira projects each Organization may use are set on the server.")
@@ -9305,6 +9349,22 @@ def transfer_item(pid: int, body: dict = Body(...), auth: dict = Depends(require
         tgt_locs_cfg = _cfg_val(tgt_team, "locations", []) or []
         carried_location = src.get("location") if (src.get("location") in tgt_locs_cfg) else ""
 
+        # RELEASE-E N-8: the receiving Org's portal rules apply to what arrives. A transfer is how a ticket reaches
+        # another Org without going through its portal, so text fields must be text, a reporter address that portal
+        # would refuse stops the transfer, and CC addresses it would not accept are left behind.
+        for _fk, _cap in (("name", _ITEM_TEXT_CAPS.get("name", 500)), ("description", _ITEM_TEXT_CAPS.get("description", 4_000_000))):
+            _fv = src.get(_fk)
+            if _fv is not None and not isinstance(_fv, str):
+                raise HTTPException(422, f"This item's {_fk} is not text, so it can't be transferred")
+            if _fv and len(_fv) > _cap:
+                raise HTTPException(422, f"This item's {_fk} is too long to transfer")
+        _rep_email = str(src.get("reporterEmail") or "").strip()
+        if _rep_email and not (_EMAIL_RE.match(_rep_email) and _intake_domain_ok(tgt_team, _rep_email)):
+            raise HTTPException(422, "The reporter's email address is not one the receiving Organization's portal "
+                                     "accepts, so this ticket can't be transferred there")
+        _cc_in = [r for r in (src.get("ccList") or []) if isinstance(r, dict)
+                  and _EMAIL_RE.match(str(r.get("email") or "").strip())
+                  and _intake_domain_ok(tgt_team, str(r.get("email") or "").strip())]
         # ── Step 1: create on the target (or find the existing one), under an IMMEDIATE lock so
         # a concurrent request with the same op re-scans after commit and skips the insert. ──
         tgt_item = {
@@ -9319,7 +9379,7 @@ def transfer_item(pid: int, body: dict = Body(...), auth: dict = Depends(require
             # CC-1: the external notify list rides the transfer (J.R.'s decision - the external
             # follower still cares after a reroute). A DELIBERATE exception: transfer drops nearly
             # every field, but this one is carried, exactly like reporter/reporterEmail above.
-            "ccList": src.get("ccList") or [],
+            "ccList": _cc_in,   # RELEASE-E N-8: only addresses the receiving portal accepts
         }
         _append_external_ref(tgt_item, {"system": _TRANSFER_SYSTEM, "kind": "transferred-from",
             "status": "linked", "operationRef": op, "sourceTeam": src_team, "sourceLabel": src_label,
@@ -9337,12 +9397,13 @@ def transfer_item(pid: int, body: dict = Body(...), auth: dict = Depends(require
                 _assign_item_key(c, tgt_item)
                 new_id = _insert_project(c, tgt_item)
                 created = True
+                # RELEASE-E N-8: the history row commits with the copy (it used to be a second transaction, so a
+                # failure there left the copy in the target and the original in place)
+                _transfer_activity(c, new_id, tgt_item, actor,
+                    f"Transferred from {src_label} ({src.get('itemKey') or '#'+str(pid)})", "", status,
+                    datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"))
         tgt_key = tgt_item.get("itemKey") or ""
         if created:
-            ts_h = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-            with db(tgt_team) as c:
-                _transfer_activity(c, new_id, tgt_item, actor,
-                    f"Transferred from {src_label} ({src.get('itemKey') or '#'+str(pid)})", "", status, ts_h)
             write_audit(tgt_team, "transfer:in", actor, new_id, tgt_item.get("name", ""),
                         changes={"from": src_team, "sourceKey": src.get("itemKey") or "", "operationRef": op})
 
@@ -10621,6 +10682,48 @@ def _import_item_id(v):
         raise HTTPException(422, f"Item id {v} is too large - nothing was imported")
     return v
 
+def _import_item_check(team: str, p: dict, cleaned: dict) -> None:
+    """RELEASE-E N-7: Import is an admin restore, so it keeps the fields the server owns (reporter, createdAt...),
+    but every item goes through the field checks create and update use, and what can point outside the item is
+    cleaned: attachments must sit under the item's own key, links must be http(s), CC addresses must be valid.
+    A status is not held to the Org's list (an Org's own export can hold items in a status renamed away), but it
+    must be plain text. Anything wrong refuses the whole file, naming the item, before anything is deleted."""
+    label = str(p.get("name") or p.get("id") or "?")[:60]
+    def bad(msg):
+        raise HTTPException(422, f'Item "{label}": {msg} - nothing was imported')
+    st = p.get("status")
+    if st not in (None, "") and (not isinstance(st, str) or len(st) > 200 or re.search(r'[<>"]', st)):
+        bad("the status must be plain text")
+    pr = p.get("priority")
+    if pr not in (None, "") and (isinstance(pr, bool) or not isinstance(pr, (int, float, str))
+                                 or (isinstance(pr, str) and not re.fullmatch(r"\s*-?\d+(\.\d+)?\s*", pr))):
+        bad("the priority must be a number")
+    for k in ("jiraTickets", "attachments", "links", "ccList", "featureFlags", "departments"):
+        if p.get(k) is not None and not isinstance(p.get(k), list):
+            bad(f"{k} must be a list")
+    if p.get("reporterEmail") and not _EMAIL_RE.match(str(p.get("reporterEmail"))):
+        bad("the reporter email address is not valid")
+    try:
+        _check_item_fields(team, {k: v for k, v in p.items() if k != "id"}, [])
+    except HTTPException as e:
+        bad(str(e.detail))
+    pid = _import_item_id(p.get("id"))
+    if p.get("attachments"):
+        kept = [a for a in p["attachments"] if isinstance(a, dict) and pid is not None
+                and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(a.get("id") or ""))
+                and str(a.get("key") or "").startswith(f"items/{pid}/{a.get('id')}/")]
+        cleaned["attachmentsDropped"] += len(p["attachments"]) - len(kept)
+        p["attachments"] = kept
+    if isinstance(p.get("extLinks"), list):   # web links (`links` holds item-to-item links, not URLs)
+        kept = [l for l in p["extLinks"] if isinstance(l, dict) and _link_scheme_ok(str(l.get("url") or "").strip())]
+        cleaned["linksDropped"] += len(p["extLinks"]) - len(kept)
+        p["extLinks"] = kept
+    if p.get("ccList"):
+        kept = [r for r in p["ccList"] if isinstance(r, dict) and _valid_email(str(r.get("email") or "").strip())
+                and _intake_domain_ok(team, str(r.get("email") or "").strip())]
+        cleaned["ccDropped"] += len(p["ccList"]) - len(kept)
+        p["ccList"] = kept
+
 @app.post("/api/import")
 def bulk_import(body: dict = Body(...), auth: dict = Depends(require_role("admin"))):
     team = auth["team"]
@@ -10651,6 +10754,9 @@ def bulk_import(body: dict = Body(...), auth: dict = Depends(require_role("admin
             if _i in _seen_ids:
                 raise HTTPException(422, f"Item id {_i} appears more than once in the file - nothing was imported")
             _seen_ids.add(_i)
+    _imp_cleaned = {"attachmentsDropped": 0, "linksDropped": 0, "ccDropped": 0}
+    for p in _projects:   # RELEASE-E N-7: checked BEFORE anything is deleted
+        _import_item_check(team, p, _imp_cleaned)
     # Review #7: rows in the per-item tables (comments, activities, watchers, notifications, Contributor access
     # grants, recent views, asset index, department index, status clock) belong to THIS Org's items. Rows of an
     # item that is not in the file always go (an id-less item could otherwise inherit them). When the file
@@ -10755,7 +10861,7 @@ def bulk_import(body: dict = Body(...), auth: dict = Depends(require_role("admin
         _imp_changes["itemsWithDeptDropped"] = _imp_dept_dropped   # DEPT-PICKER-1: per-item detail is on each blob's departmentsDropped
     write_audit(team, "import", username, changes=_imp_changes)
     return {"ok": True, "imported": len(body.get("projects", [])), "itemsWithDeptDropped": _imp_dept_dropped,
-            "jiraLinksDropped": _imp_jira_dropped}
+            "jiraLinksDropped": _imp_jira_dropped, **_imp_cleaned}   # RELEASE-E N-7
 
 # ── Audit log viewer ──────────────────────────────────────────────────────────
 def _audit_forbidden_page(team: str) -> str:
@@ -10840,7 +10946,8 @@ def audit_page(request: FRequest, team: str = "development", search: str = "",  
     def row_html(r):
         action = html.escape(r["action"])
         color  = ACTION_COLOR.get(r["action"].split(":")[0], "#888")
-        proj   = f'<span style="color:#333">#{r["project_id"]} {html.escape(r["project_name"] or "")}</span>' if r["project_id"] else ""
+        proj   = (f'<span style="color:#333">#{html.escape(str(r["project_id"]))} {html.escape(r["project_name"] or "")}</span>'
+                  if r["project_id"] else "")   # RELEASE-E N-1: the id is escaped too
         changes_html = ""
         if r["changes"]:
             try:
@@ -13219,6 +13326,25 @@ def transition_jira_issue(key: str, body: dict = Body(...),
     return {"ok": True, "transitionId": match["id"], "toStatus": target_status}
 
 # ── Jira → Roadmap status sync (forward-only, change-gated) ───────────────────
+_JIRA_SYNC_STAMP_HOURS = 6
+
+def _jira_sync_write_needed(stored_text: str, current: dict) -> bool:
+    """RELEASE-E N-13: True when a Jira sync pass changed anything worth writing (see jira_pull_sync)."""
+    try:
+        stored = json.loads(stored_text)
+    except Exception:
+        return True
+    if {k: v for k, v in stored.items() if k != "jiraLastSync"} != \
+            {k: v for k, v in current.items() if k != "jiraLastSync"}:
+        return True
+    try:
+        last = datetime.fromisoformat(str(stored.get("jiraLastSync") or "").replace(" UTC", "").replace("Z", "+00:00"))
+        if last.tzinfo is None:
+            last = last.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return True
+    return (datetime.now(timezone.utc) - last).total_seconds() > _JIRA_SYNC_STAMP_HOURS * 3600
+
 @app.post("/api/jira/pull/{pid}")
 def jira_pull_sync(pid: int, body: dict = Body({}), x_team: Optional[str] = Header(None),
                    auth: dict = Depends(require_role("admin", "editor"))):
@@ -13247,10 +13373,14 @@ def jira_pull_sync(pid: int, body: dict = Body({}), x_team: Optional[str] = Head
     if not tickets:
         return {"changed": False, "reason": "no tickets linked", "issues": []}
 
+    # RELEASE-E N-13: every key this sync reads, in ONE connection (it was one connection per key, per item)
+    with db(team) as c:
+        _cfg_rows = {r["key"]: r["value"] for r in c.execute(
+            "SELECT key, value FROM config WHERE key IN ('jiraStatusMapping','jiraPullStatusMap','statuses',"
+            "'statusIsTerminal','statusIsReleased','pointsEstimate','statusIsActive','jiraAssigneeMap')").fetchall()}
     def cfg(k):
-        with db(team) as c:
-            r = c.execute("SELECT value FROM config WHERE key=?", (k,)).fetchone()
-        return json.loads(r["value"]) if r else {}
+        v = _cfg_rows.get(k)
+        return json.loads(v) if v else {}
 
     fwd_map      = cfg("jiraStatusMapping")
     rev_map      = {v: k for k, v in fwd_map.items() if v}
@@ -13476,7 +13606,13 @@ def jira_pull_sync(pid: int, body: dict = Body({}), x_team: Optional[str] = Head
             # Only a user-meaningful change (status advance, feature-flag or points change)
             # bumps it; pure sync-metadata refreshes keep the existing token.
             _keep_ts = None if (any_changed or ff_changed or points_changed or assignee_filled) else cur_row["updated_ts"]
-            _save_project(c, pid, current, _keep_ts)
+            # RELEASE-E N-13: nothing changed but the "last synced" stamp -> no write (each one rewrote the row, its
+            # index columns and the search table, about 20 kB of database log per item per run). The stamp only
+            # feeds the Sync button's tooltip, so it is refreshed when it is over 6 hours old.
+            if _keep_ts is not None and not _jira_sync_write_needed(cur_row["data"], current):
+                pass
+            else:
+                _save_project(c, pid, current, _keep_ts)
         else:
             _save_project(c, pid, p)
 
@@ -13734,6 +13870,16 @@ def _comment_has_content(html_body: str) -> bool:
 _TODO_TITLE_MAX = 1000     # RELEASE-C M-5
 _COMMENT_MAX = 4_000_000   # RELEASE-C M-5: the largest real comment (6 pasted images) is 2.4 MB
 
+def _item_id_param(v) -> int:
+    """RELEASE-E N-1: an item id from a request body - a whole number (or its digits as text), else 422."""
+    if isinstance(v, bool):
+        raise HTTPException(422, "item_id must be a whole number")
+    if isinstance(v, int):
+        return v
+    if isinstance(v, str) and v.strip().isdigit():
+        return int(v.strip())
+    raise HTTPException(422, "item_id must be a whole number")
+
 def _comment_size_ok(text) -> None:
     if text is not None and not isinstance(text, str):
         raise HTTPException(422, "A comment must be text")
@@ -13749,7 +13895,9 @@ def add_comment(body: dict = Body(...), auth: dict = Depends(require_role("admin
     # NOT grant a Contributor item access (see the _notify_on_comment call below).
     team = auth["team"]
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    item_id = body.get("item_id")
+    # RELEASE-E N-1: the item id must be a whole number naming an item that exists. Text went into the integer
+    # column unchanged and the audit page printed it raw (a viewer could plant script there).
+    item_id = _item_id_param(body.get("item_id"))
     author  = auth["username"]   # comment author is always the authenticated poster (no client override)
     _comment_size_ok(body.get("body", ""))   # RELEASE-C M-5
     # Stage 4: single-level threads. Normalize parent_id to the thread ROOT - if the
@@ -13757,6 +13905,8 @@ def add_comment(body: dict = Body(...), auth: dict = Depends(require_role("admin
     # a missing one (→ top-level). Guarantees at most one level regardless of client.
     parent_id = body.get("parent_id")
     with db(team, immediate=True) as c:
+        if not c.execute("SELECT 1 FROM projects WHERE id=?", (item_id,)).fetchone():
+            raise HTTPException(404, "Item not found")   # RELEASE-E N-1
         # Contributor scope: may only comment on an in-scope item (admin/editor bypass).
         if auth.get("role") == "contributor":
             require_item_scope(c, auth, _get_item_blob(c, item_id))
@@ -14029,7 +14179,7 @@ def set_jira_pull_floor(body: dict = Body({}), auth: dict = Depends(require_role
         c.execute("INSERT INTO config(key,value) VALUES('jiraPullFloor',?) "
                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(val),))
     write_audit(team, "jira:set-pull-floor", auth["username"], changes={"floor": val})
-    return {"floor": val, "changed": True}
+    return {"floor": val, "changed": True, "configVersions": _cfg_versions(team, "jiraPullFloor")}   # RELEASE-E N-4
 
 def _jira_assignable_users(team) -> list:
     """Distinct assignable Jira users across the Org's mapped Jira projects: [{accountId, displayName}]."""
@@ -14088,7 +14238,8 @@ def seed_jira_assignee_map(body: dict = Body({}), auth: dict = Depends(require_r
     write_audit(team, "jira:seed-assignee-map", auth["username"],
                 changes={"matched": matched, "unmatched": len(unmatched), "skipped": len(skipped)})
     return {"matched": matched, "unmatched": len(unmatched), "unmatchedNames": unmatched,
-            "skipped": len(skipped), "total": len(jira_users), "map": merged}
+            "skipped": len(skipped), "total": len(jira_users), "map": merged,
+            "configVersions": _cfg_versions(team, "jiraAssigneeMap")}   # RELEASE-E N-4
 
 # ── JIRA-PULL-1 Stage 2: candidate query + dedupe (returns a list; creates NOTHING) ──────────────────
 def _pull_floor_to_jql_bound(floor_iso: str, account_tz: str) -> str:
@@ -15324,7 +15475,10 @@ def _mirror_sprints(team, actor):
 def jira_mirror_sprints(auth: dict = Depends(require_role("admin"))):
     """JIRA-SPRINT-1 Stage 2: mirror the board's non-closed sprints into Flow as read-only entities.
     Admin only. Entities only - sets no item sprintId (Stage 3)."""
-    return _mirror_sprints(auth["team"], auth["username"])
+    out = _mirror_sprints(auth["team"], auth["username"])
+    if isinstance(out, dict):
+        out["configVersions"] = _cfg_versions(auth["team"], "sprints")   # RELEASE-E N-4
+    return out
 
 # ── JIRA-SPRINT-1 Stage 3: sprint MEMBERSHIP (set item sprintId from Jira) ───────────────────────────────
 def _item_mirrored_membership(sprint_field, nonclosed_map):
@@ -16485,6 +16639,7 @@ def spawn_recurrence(pid: int, body: dict = Body({}), auth: dict = Depends(requi
         _assign_item_key(c, new_item)   # fresh per-product key - never inherit the parent's (unique index)
         new_id = _insert_project(c, new_item)
         _save_project(c, new_id, {**new_item, "id": new_id})
+        _recur_mark_next(c, pid, new_id)   # RELEASE-E N-5
         new_row = c.execute("SELECT * FROM projects WHERE id=?", (new_id,)).fetchone()
     result = json.loads(new_row["data"])
     result["id"] = new_id
@@ -16541,8 +16696,46 @@ def _recur_next_cycle_missing(c, pid: int, p: dict, today) -> bool:
             pass
     if not days or (today - max(days)).days > _RECUR_RESPAWN_DAYS:
         return False
-    return c.execute("SELECT 1 FROM projects WHERE json_extract(data,'$.recurrence_parent')=? LIMIT 1",
-                     (pid,)).fetchone() is None
+    # RELEASE-E N-5: a next cycle was made once. If it is gone, someone deleted it: the series stays ended (the timer
+    # used to make it again every run for 14 days, using up a key each time).
+    if p.get("recurNext"):
+        return False
+    nxt = c.execute("SELECT id FROM projects WHERE json_extract(data,'$.recurrence_parent')=? LIMIT 1",
+                    (pid,)).fetchone()
+    if nxt:
+        _recur_mark_next(c, pid, nxt["id"])   # an item from before the mark existed: mark it now
+        return False
+    return True
+
+def _recur_mark_next(c, pid: int, next_id: int) -> None:
+    """RELEASE-E N-5: record on a recurring item the next cycle it spawned (blob-only, timestamp kept)."""
+    row = c.execute("SELECT data FROM projects WHERE id=?", (pid,)).fetchone()
+    if not row:
+        return
+    p = json.loads(row["data"])
+    if p.get("recurNext") != next_id:
+        p["recurNext"] = next_id
+        c.execute("UPDATE projects SET data=? WHERE id=?", (json.dumps(p), pid))
+
+def _recur_needs_look(p: dict, terminal: dict, today) -> bool:
+    """RELEASE-E N-14: decided WITHOUT the write lock - only an item this says yes to is locked and re-checked. The
+    pass used to lock every recurring item on every timer run, and finished cycles keep their recurrence, so the
+    list only grows."""
+    from datetime import date as _date
+    if (p.get("recurrence") or "none") in ("none", "") or (p.get("status") or "") in RESERVED_TERMINAL_STATUSES:
+        return False
+    if terminal.get(p.get("status") or ""):
+        if p.get("recurNext"):
+            return False
+        days = []
+        for v in (p.get("releaseDate"), p.get("completedAt")):
+            try:
+                days.append(_date.fromisoformat(str(v or "")[:10]))
+            except ValueError:
+                pass
+        return bool(days) and (today - max(days)).days <= _RECUR_RESPAWN_DAYS
+    day = _recur_release_day(p.get("due"))
+    return bool(day) and today >= day
 
 def _auto_release_recurring(team: str, today_iso: str = None) -> dict:
     """Release every due, unfinished recurring item in one Org and spawn each next cycle. Idempotent: a
@@ -16554,9 +16747,17 @@ def _auto_release_recurring(team: str, today_iso: str = None) -> dict:
         cfg = {r["key"]: json.loads(r["value"]) for r in c.execute(
             "SELECT key, value FROM config WHERE key IN ('statusIsActive','statusIsReleased','statusIsBlocked',"
             "'statusIsTerminal','statusIsOffFlow','statusIsWaiting','statusIsParked')").fetchall()}
-        cands = [r["id"] for r in c.execute(
-            "SELECT id FROM projects WHERE COALESCE(json_extract(data,'$.recurrence'),'none') NOT IN ('none','')"
-        ).fetchall()]
+        _rows = c.execute(
+            "SELECT id, data FROM projects WHERE COALESCE(json_extract(data,'$.recurrence'),'none') NOT IN ('none','')"
+        ).fetchall()
+    _term = cfg.get("statusIsTerminal") or {}
+    cands = []
+    for r in _rows:   # RELEASE-E N-14: lock only what may change
+        try:
+            if _recur_needs_look(json.loads(r["data"]), _term, today):
+                cands.append(r["id"])
+        except Exception:
+            cands.append(r["id"])
     released = next((k for k, v in (cfg.get("statusIsReleased") or {}).items() if v), "")
     terminal = cfg.get("statusIsTerminal") or {}
     if not released or not cands:
