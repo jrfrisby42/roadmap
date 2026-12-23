@@ -5025,6 +5025,9 @@ def get_all(auth: dict = Depends(require_auth)):
             # System tab should render for them. Only the boolean crosses to the browser - the
             # SYS_STATUS_USERS allowlist NEVER does, so it leaks nothing about who else is on it.
             "sysStatusVisible": _is_operator(auth),
+            # RELEASE-D M-6: each config key's version, sent back as X-Config-Base on a whole-list save.
+            "configVersions": {r["key"]: _cfg_ver(r["value"]) for r in config_rows
+                               if r["key"] not in _CFG_UNVERSIONED},
             # SHELL-IA-1 Stage 3: per-user top-bar-views IA (tabs + scope chip + rail hidden on collapse).
             # Stored on the user's own record in config['users'] (beside ownerFilter/revokedAt); returned
             # here as a plain per-user boolean. Default ON (opt-OUT): absent = ON; explicit false = the old
@@ -6727,12 +6730,22 @@ def update_project(pid: int, body: dict, background: BackgroundTasks = None,
 
         # Validate: parallelResources cannot be changed while item is in an active status
         current_status = old.get("status", "")
-        if active_map.get(current_status):
+        if active_map.get(current_status) and "parallelResources" in body:   # RELEASE-D: absent = unchanged
             old_pr = float(old.get("parallelResources") or 1)
             new_pr = float(body.get("parallelResources") or 1)
             if abs(old_pr - new_pr) > 0.001:
                 raise HTTPException(422, f"Parallel Resources cannot be changed while item is active (status: {current_status!r})")
 
+        # RELEASE-D H-7: a save may send only the fields it changed, so the weeks rule also checks the pair as it
+        # will be stored (the body-only check above misses a save that sends one of the two).
+        if "testWeeks" in body or "dueWeeks" in body:
+            try:
+                _tw = float(body.get("testWeeks", old.get("testWeeks")) or 0)
+                _dw = float(body.get("dueWeeks", old.get("dueWeeks")) or 0)
+            except (TypeError, ValueError):
+                _tw = _dw = 0
+            if _tw > 0 and _dw > 0 and _tw >= _dw:
+                raise HTTPException(422, f"Test period ({_tw:g}w) cannot equal or exceed the time estimate ({_dw:g}w)")
         changes = {k: {"from": old.get(k), "to": v}
                    for k, v in body.items()
                    if old.get(k) != v and k not in {"jiraTickets","description","notes","resolution"}}
@@ -6833,7 +6846,10 @@ def update_project(pid: int, body: dict, background: BackgroundTasks = None,
         # `merged` AFTER the SERVER_OWNED restore, so they never depend on what the client sent. The open
         # Blocked flag is auto-cleared post-commit below. (Planning commit still writes status directly.)
         now_ts = datetime.now(timezone.utc).isoformat()
-        _client_owner_explicit = "dev" in body and bool((body.get("dev") or "").strip())
+        # RELEASE-D: an explicit Team pick = a Team this save CHANGES. A whole-item save always carried the old Team,
+        # which counted as a pick and stopped the Team following an assignee change made on the item page.
+        _client_owner_explicit = ("dev" in body and bool((body.get("dev") or "").strip())
+                                  and (body.get("dev") or "").strip() != (old.get("dev") or "").strip())
         changes.update(_item_save_rules(c, pid, old, merged, cfg, username, now_ts, _client_owner_explicit))
         # POINTS-ESTIMATE-1: points set or changed -> the estimate follows the Org's table, unless this same
         # save also changed the estimate (the person's value wins, and it stops being table-owned).
@@ -7581,9 +7597,40 @@ def _guard_users_write(team: str, body, caller: str, c=None):
     return pw_changed, renamed
 
 
+# ── RELEASE-D M-6 (code review 2026-12-22): whole-list saves carry a version ─────────────────────────────────
+# Config lists (releases, sprints, boards, statuses...) are saved whole. Two people saving from lists loaded at
+# different times meant the second save silently undid the first (one added release vanished). Each config key
+# now has a version: a short hash of its stored text. /api/all and the list GETs hand it out (configVersions /
+# X-Config-Version), the page sends it back as X-Config-Base, and a save against a list that changed since is
+# refused with 409. A request without the header is accepted (a tab from before this release). `users` is not
+# versioned: every Microsoft sign-in updates it, and its save already keeps the server-owned fields.
+_CFG_UNVERSIONED = frozenset({"users"})
+
+def _cfg_ver(text) -> str:
+    return hashlib.sha1((text or "").encode("utf-8")).hexdigest()[:16]
+
+def _cfg_current_ver(team: str, key: str) -> str:
+    with db(team) as c:
+        row = c.execute("SELECT value FROM config WHERE key=?", (key,)).fetchone()
+    return _cfg_ver(row["value"] if row else "")
+
+def _cfg_base_check(c, key: str, request) -> None:
+    """Run INSIDE the write's db(team, immediate=True) block, so the check and the write hold one lock."""
+    base = request.headers.get("X-Config-Base") if request is not None else None
+    if not base or key in _CFG_UNVERSIONED:
+        return
+    row = c.execute("SELECT value FROM config WHERE key=?", (key,)).fetchone()
+    if base != _cfg_ver(row["value"] if row else ""):
+        raise HTTPException(409, "Someone else changed this list since this page loaded it. "
+                                 "Reload the page, then make your change again.")
+
+def _cfg_ver_header(response, team: str, key: str) -> None:
+    if response is not None and key not in _CFG_UNVERSIONED:
+        response.headers["X-Config-Version"] = _cfg_current_ver(team, key)
+
 @app.put("/api/config/{key}")
 def set_config(key: str, response: Response, body = Body(...), username: str = "",
-               auth: dict = Depends(require_role("admin"))):
+               auth: dict = Depends(require_role("admin")), request: FRequest = None):
     team = auth["team"]
     username = _audit_actor(username, auth)
     if key not in VALID_KEYS:
@@ -7624,11 +7671,13 @@ def set_config(key: str, response: Response, body = Body(...), username: str = "
             if _always not in body:
                 body = body + [_always]
     if key != "users":   # users was written above, under the lock its checks ran in
-        with db(team) as c:
+        with db(team, immediate=True) as c:
+            _cfg_base_check(c, key, request)   # RELEASE-D M-6
             c.execute("INSERT INTO config(key,value) VALUES(?,?) "
                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                       (key, json.dumps(body)))
     write_audit(team, f"config:{key}", username, changes={"updated": key})
+    _cfg_ver_header(response, team, key)   # RELEASE-D M-6
     # Defining/changing a product's keyPrefix backfills keys for its existing items.
     if key == "products":
         try:
@@ -7651,11 +7700,13 @@ def _read_boards(team: str):
         return []
 
 @app.get("/api/boards")
-def get_boards(auth: dict = Depends(require_auth)):
+def get_boards(response: Response, auth: dict = Depends(require_auth)):
+    _cfg_ver_header(response, auth["team"], "boards")   # RELEASE-D M-6
     return {"boards": _read_boards(auth["team"])}
 
 @app.put("/api/boards")
-def put_boards(body = Body(...), auth: dict = Depends(require_role("admin", "editor"))):
+def put_boards(request: FRequest, response: Response, body = Body(...),
+             auth: dict = Depends(require_role("admin", "editor"))):
     team = auth["team"]
     boards = body.get("boards") if isinstance(body, dict) else body
     if not isinstance(boards, list):
@@ -7684,11 +7735,13 @@ def put_boards(body = Body(...), auth: dict = Depends(require_role("admin", "edi
                 col.pop("wip", None)
             elif isinstance(wip, bool) or not isinstance(wip, int) or not (1 <= wip <= 999):
                 raise HTTPException(422, f"column '{col.get('name') or ''}' limit must be a whole number from 1 to 999")
-    with db(team) as c:
+    with db(team, immediate=True) as c:
+        _cfg_base_check(c, "boards", request)   # RELEASE-D M-6
         c.execute("INSERT INTO config(key,value) VALUES('boards',?) "
                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                   (json.dumps(boards),))
     write_audit(team, "beta:boards", auth["username"], changes={"count": len(boards)})
+    _cfg_ver_header(response, team, "boards")   # RELEASE-D M-6
     return {"boards": boards}
 
 # ── Beta: Saved filters (per-user, follows the user across browsers/devices) ──
@@ -7745,11 +7798,13 @@ def _read_sprints(team: str):
         return []
 
 @app.get("/api/sprints")
-def get_sprints(auth: dict = Depends(require_auth)):
+def get_sprints(response: Response, auth: dict = Depends(require_auth)):
+    _cfg_ver_header(response, auth["team"], "sprints")   # RELEASE-D M-6
     return {"sprints": _read_sprints(auth["team"])}
 
 @app.put("/api/sprints")
-def put_sprints(body = Body(...), auth: dict = Depends(require_role("admin", "editor"))):
+def put_sprints(request: FRequest, response: Response, body = Body(...),
+             auth: dict = Depends(require_role("admin", "editor"))):
     team = auth["team"]
     sprints = body.get("sprints") if isinstance(body, dict) else body
     if not isinstance(sprints, list):
@@ -7772,6 +7827,7 @@ def put_sprints(body = Body(...), auth: dict = Depends(require_role("admin", "ed
     # D1 (review #10): the mirrored-sprint check and the write share one lock, so a Jira mirror run that commits
     # in between can no longer be reverted by this save.
     with db(team, immediate=True) as c:
+        _cfg_base_check(c, "sprints", request)   # RELEASE-D M-6
         _row = c.execute("SELECT value FROM config WHERE key='sprints'").fetchone()
         try:
             _stored_list = json.loads(_row["value"]) if _row else []
@@ -7803,6 +7859,7 @@ def put_sprints(body = Body(...), auth: dict = Depends(require_role("admin", "ed
         if reason: changes["reason"] = reason[:200]
         if detail: changes["detail"] = detail[:500]
     write_audit(team, "beta:sprints", auth["username"], changes=changes)
+    _cfg_ver_header(response, team, "sprints")   # RELEASE-D M-6
     return {"sprints": sprints}
 
 # ── Gantt baselines (GANTT-BASELINE-1) ─────────────────────────────────────────
@@ -8005,11 +8062,13 @@ def get_shipped(month: str = "", auth: dict = Depends(require_role("admin", "edi
 
 
 @app.get("/api/releases")
-def get_releases(auth: dict = Depends(require_auth)):
+def get_releases(response: Response, auth: dict = Depends(require_auth)):
+    _cfg_ver_header(response, auth["team"], "releases")   # RELEASE-D M-6
     return {"releases": _read_releases(auth["team"])}
 
 @app.put("/api/releases")
-def put_releases(body = Body(...), auth: dict = Depends(require_role("admin", "editor"))):
+def put_releases(request: FRequest, response: Response, body = Body(...),
+             auth: dict = Depends(require_role("admin", "editor"))):
     team = auth["team"]
     releases = body.get("releases") if isinstance(body, dict) else body
     if not isinstance(releases, list):
@@ -8019,11 +8078,13 @@ def put_releases(body = Body(...), auth: dict = Depends(require_role("admin", "e
             raise HTTPException(422, "each release needs an id and a name")
         if r.get("state") not in _RELEASE_STATES:
             raise HTTPException(422, f"invalid release state {r.get('state')!r}")
-    with db(team) as c:
+    with db(team, immediate=True) as c:
+        _cfg_base_check(c, "releases", request)   # RELEASE-D M-6
         c.execute("INSERT INTO config(key,value) VALUES('releases',?) "
                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                   (json.dumps(releases),))
     write_audit(team, "beta:releases", auth["username"], changes={"count": len(releases)})
+    _cfg_ver_header(response, team, "releases")   # RELEASE-D M-6
     return {"releases": releases}
 
 # ── Team Calendar: assignment types + assignments (Phase 1) ───────────────────
@@ -8045,11 +8106,13 @@ def _read_assignment_types(team: str):
     return v if isinstance(v, list) else list(_DEFAULT_ASSIGNMENT_TYPES)
 
 @app.get("/api/assignment-types")
-def get_assignment_types(auth: dict = Depends(require_auth)):
+def get_assignment_types(response: Response, auth: dict = Depends(require_auth)):
+    _cfg_ver_header(response, auth["team"], "assignmentTypes")   # RELEASE-D M-6
     return {"assignmentTypes": _read_assignment_types(auth["team"])}
 
 @app.put("/api/assignment-types")
-def put_assignment_types(body = Body(...), auth: dict = Depends(require_role("admin"))):
+def put_assignment_types(request: FRequest, response: Response, body = Body(...),
+                         auth: dict = Depends(require_role("admin"))):
     team = auth["team"]
     types = body.get("assignmentTypes") if isinstance(body, dict) else body
     if not isinstance(types, list):
@@ -8095,10 +8158,12 @@ def put_assignment_types(body = Body(...), auth: dict = Depends(require_role("ad
             raise HTTPException(422, f"the built-in type {pv.get('name', pid)!r} cannot be deleted")
     if default_count > 1:
         raise HTTPException(422, "only one assignment type may be the default")
-    with db(team) as c:
+    with db(team, immediate=True) as c:
+        _cfg_base_check(c, "assignmentTypes", request)   # RELEASE-D M-6
         c.execute("INSERT INTO config(key,value) VALUES('assignmentTypes',?) "
                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(clean),))
     write_audit(team, "assignment-types", auth["username"], changes={"count": len(clean)})
+    _cfg_ver_header(response, team, "assignmentTypes")   # RELEASE-D M-6
     return {"assignmentTypes": clean}
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")

@@ -3231,9 +3231,77 @@ const API = {
     if(!r.ok) throw new Error(await r.text());
     return r.json();
   },
-  async get(path)       { const t=this._token(); return this._withRenew(t, ()=>fetch(path, {headers:this._authHeaders()})); },
-  async post(path,body) { this._assertTeam(); const t=this._token(); return this._withRenew(t, ()=>fetch(path,{method:'POST',  headers:this._h(), body:JSON.stringify(body)})); },
-  async put(path,body)  { this._assertTeam(); const t=this._token(); return this._withRenew(t, ()=>fetch(path,{method:'PUT',   headers:this._h(), body:JSON.stringify(body)})); },
+  // ── RELEASE-D (code review 2026-12-22 H-7): item saves send only what changed ──────────────────────
+  // About 40 places save an item, most by sending the whole in-memory copy. A tab open for an hour then
+  // put back every field it held, undoing what other people had changed since. The server merges a save
+  // into the stored item, so a save only needs the fields this tab changed. _itemBase keeps each item as
+  // the server last returned it (field -> JSON text); put() to /api/projects/{id} sends only the fields
+  // that differ from it, plus control keys (_username, _baseUpdatedTs...). No copy yet -> the whole body,
+  // as before. A field this tab never touched is never sent, so it can't overwrite a newer value.
+  _itemBase: new Map(),
+  _baseRecord(it){
+    if(!it || typeof it !== 'object' || Array.isArray(it) || it.id == null || typeof it.name !== 'string') return;
+    const m = {};
+    for(const k in it){ try { m[k] = JSON.stringify(it[k]); } catch(e){} }
+    this._itemBase.set(Number(it.id), m);
+  },
+  _basePatch(id, body){
+    const base = this._itemBase.get(Number(id));
+    if(!base || !body || typeof body !== 'object' || Array.isArray(body)) return body;
+    const out = {};
+    for(const k in body){
+      if(k.charAt(0) === '_' || !(k in base)){ out[k] = body[k]; continue; }
+      let s; try { s = JSON.stringify(body[k]); } catch(e){ out[k] = body[k]; continue; }
+      if(s !== base[k]) out[k] = body[k];
+    }
+    return out;
+  },
+  _afterRead(path, res){
+    try {
+      const p = String(path).split('?')[0];
+      if(p === '/api/all' && res){
+        (res.projects || []).forEach(it => this._baseRecord(it));
+        if(res.configVersions) Object.assign(this._cfgVer, res.configVersions);   // M-6
+      } else if(/^\/api\/(projects|items)\/\d+$/.test(p)) this._baseRecord(res);
+    } catch(e){}
+  },
+  // ── RELEASE-D M-6: whole-list saves carry the version this tab loaded (X-Config-Base); the server refuses a
+  // save over a list someone else changed since (409). Saves of one key run one at a time so the second
+  // carries the version the first returned.
+  _cfgVer: {},
+  _cfgQueue: {},
+  _cfgKey(path){
+    const p = String(path).split('?')[0];
+    const m = /^\/api\/config\/([A-Za-z0-9_]+)$/.exec(p);
+    if(m) return m[1] === 'users' ? '' : m[1];
+    return ({'/api/boards':'boards','/api/sprints':'sprints','/api/releases':'releases','/api/assignment-types':'assignmentTypes'})[p] || '';
+  },
+  _noteCfgVer(key, r){ try { const v = r && r.headers && r.headers.get('X-Config-Version'); if(key && v) this._cfgVer[key] = v; } catch(e){} },
+  async get(path){
+    const t=this._token(), ck=this._cfgKey(path);
+    const res = await this._withRenew(t, ()=>fetch(path, {headers:this._authHeaders()}).then(r=>{ if(ck) this._noteCfgVer(ck, r); return r; }));
+    this._afterRead(path, res);
+    return res;
+  },
+  async post(path,body) {
+    this._assertTeam(); const t=this._token();
+    const res = await this._withRenew(t, ()=>fetch(path,{method:'POST',  headers:this._h(), body:JSON.stringify(body)}));
+    if(String(path).split('?')[0] === '/api/projects') this._baseRecord(res);   // RELEASE-D: a new item's first copy
+    return res;
+  },
+  async put(path,body)  {
+    this._assertTeam(); const t=this._token();
+    const im = /^\/api\/projects\/(\d+)$/.exec(String(path).split('?')[0]);
+    if(im) body = this._basePatch(+im[1], body);   // RELEASE-D H-7: only what changed
+    const ck = this._cfgKey(path);
+    const run = ()=>this._withRenew(t, ()=>fetch(path,{method:'PUT', headers:this._h(ck && this._cfgVer[ck] ? {'X-Config-Base': this._cfgVer[ck]} : {}),
+                                                      body:JSON.stringify(body)}).then(r=>{ if(ck) this._noteCfgVer(ck, r); return r; }));
+    if(!ck){ const res = await run(); if(im) this._baseRecord(res); return res; }
+    const prev = this._cfgQueue[ck] || Promise.resolve();
+    const p = prev.catch(()=>{}).then(run);
+    this._cfgQueue[ck] = p;
+    return p;
+  },
   async patch(path,body){ this._assertTeam(); const t=this._token(); return this._withRenew(t, ()=>fetch(path,{method:'PATCH', headers:this._h(), body:JSON.stringify(body)})); },
   async del(path)       { this._assertTeam(); const t=this._token(); return this._withRenew(t, ()=>fetch(path,{method:'DELETE',headers:this._authHeaders()})); },
   // ATTACH-URL-1: fetch a binary body (an attachment) WITH auth and return an object URL. An <img src>
@@ -20391,7 +20459,9 @@ function renderItemPage(p){
   // default - no contentEditable, no toolbar, no Save/Cancel chrome on first paint. Editors
   // click to edit in place (Tiptap on /beta via the window bridge; classic contentEditable
   // otherwise). Nothing mounts on load; _ipDescShowRead also re-resolves inline-image presigns.
-  _ipDescShowRead(p, canEdit);
+  // RELEASE-D H-7: a redraw of the SAME item (an inline field save, a status change) leaves an open description
+  // editor alone - it used to tear it down and throw the typing away. Another item still gets the read view.
+  if(!(_ipDescEditing && _ipDescEditFor === p.id && canEdit)) _ipDescShowRead(p, canEdit);
   if(canEdit && !notesEl._ipClickWired){   // wire once - #ipNotes persists across renders
     notesEl._ipClickWired = true;
     notesEl.addEventListener('click', _ipDescOnClick);
@@ -20907,6 +20977,7 @@ function rehydrateInlineImages(pid){
 // item (reading the LIVE item) and absent on the classic shell - the handlers null-check
 // and degrade to the classic editor (or no-op for viewers), never throw.
 let _ipDescEditing = false;
+let _ipDescEditFor = null;   // RELEASE-D H-7: the item the open description editor belongs to
 let _ipDescOriginal = null;   // description snapshot taken at edit-ENTRY (Cancel restore)
 function _ipDescShowRead(p, canEdit){
   const notesEl = document.getElementById('ipNotes'); if(!notesEl) return;
@@ -20943,6 +21014,7 @@ function _ipDescEnterEdit(){
   if(_ipDescEditing || !_ipCanWrite(projects.find(x=>x.id===_itemPageId))) return;
   const p = projects.find(x=>x.id===_itemPageId); if(!p) return;
   _ipDescEditing = true;
+  _ipDescEditFor = p.id;
   _ipDescOriginal = p.description||'';            // edit-entry snapshot (Cancel)
   notesEl.classList.remove('ip-desc-editable');
   const sv=document.getElementById('ipNotesSaveBtn'), cn=document.getElementById('ipNotesCancelBtn');
@@ -20969,7 +21041,11 @@ function cancelItemPageNotes(){ if(_ipDescEditing) _ipDescExitEdit(); }
 async function saveItemPageNotes(){
   // /beta rich-text editor (Tiptap) owns save when mounted: getHTML→sanitize→PUT→Jira
   // basic-subset. Null in classic / flag-off / fallback, so this path is then unchanged.
-  if(window._frzRichSave){ try{ await window._frzRichSave(); }catch(e){} _frzClearDrafts(); _ipDescExitEdit(); return; }   // SESS-1: recovered on save
+  if(window._frzRichSave){
+    let ok; try{ ok = await window._frzRichSave(); }catch(e){ ok = false; }
+    if(ok === false) return;   // RELEASE-D H-7: the save failed - keep the editor and the draft so Save can retry
+    _frzClearDrafts(); _ipDescExitEdit(); return;   // SESS-1: recovered on save
+  }
   if(!_itemPageId) return;
   const p = projects.find(x=>x.id===_itemPageId);
   if(!p) return;
@@ -20979,10 +21055,12 @@ async function saveItemPageNotes(){
   // clone so the live editor keeps showing the image.
   const _nClone = document.getElementById('ipNotes').cloneNode(true);
   _nClone.querySelectorAll('img[data-att-key]').forEach(im=>im.removeAttribute('src'));
-  p.description = _nClone.innerHTML;
+  const _newDesc = _nClone.innerHTML;
   try {
-    const saved = await putItemGuarded(_itemPageId, {...p, _username:getUsername()});   // Stage 3: conflict-checked
+    // RELEASE-D H-7: the local copy changes only once the server has the text (a failed save used to look saved)
+    const saved = await putItemGuarded(_itemPageId, {...p, description:_newDesc, _username:getUsername()});   // Stage 3: conflict-checked
     if(!saved){ _ipDescExitEdit(); return; }   // conflict -> Reload: show the latest description
+    p.description = _newDesc;
     if(saved.updated_ts) p.updated_ts = saved.updated_ts;
     // Sync description to Jira if changed - append roadmap notes
     if(jiraConfigured && p.jiraTickets?.length && oldDescription.trim() !== p.description.trim()){
@@ -35502,17 +35580,21 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
     var tmp=document.createElement('div'); tmp.innerHTML=ed.getHTML();
     [].slice.call(tmp.querySelectorAll('img[data-att-key]')).forEach(function(im){ im.removeAttribute('src'); });
     var clean=frzSanitize(tmp.innerHTML);
-    return _frzPersistDescription(p, clean).then(function(ok){ if(ok) _frzFlashSaved(); });
+    return _frzPersistDescription(p, clean).then(function(ok){ if(ok===true) _frzFlashSaved(); return ok; });
   }
   // Shared persist (editor Save + DESC-CHECKBOX-1 read-view tick): conflict-checked PUT, then the Jira
   // replace-push when the ADF changed. Resolves true when a save was made.
+  // Resolves true (saved), 'same' (nothing to save), 'reload' (conflict -> the user chose Reload) or false (the
+  // save failed: the editor stays open with the text, and the next Save tries again).
   function _frzPersistDescription(p, clean){
     var oldDesc=p.description||'';
-    if(clean===oldDesc) return Promise.resolve(false);   // dirty check - no redundant writes
-    p.description=clean;
+    if(clean===oldDesc) return Promise.resolve('same');   // dirty check - no redundant writes
+    // RELEASE-D H-7: the local copy changes only once the server has the text. It used to change first, so a
+    // failed save looked saved and the retry was skipped as "no change".
     // ITEM-PAGE-PARITY-1 Stage 3: conflict-checked (null = the user chose Reload; nothing to push to Jira).
-    return _call('putItemGuarded', p.id, Object.assign({}, p, {_username:_call('getUsername')})).then(function(saved){
-      if(!saved) return;
+    return _call('putItemGuarded', p.id, Object.assign({}, p, {description:clean, _username:_call('getUsername')})).then(function(saved){
+      if(!saved) return 'reload';
+      p.description=clean;
       if(saved.updated_ts) p.updated_ts=saved.updated_ts;
       var jc=_val('jiraConfigured',false);
       if(jc && p.jiraTickets && p.jiraTickets.length && _call('_frzAdfSyncKey', oldDesc)!==_call('_frzAdfSyncKey', clean)){
@@ -35541,7 +35623,7 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
           created_by:_call('getUsername'), message:'Description synced to Jira (primary ticket)', status:'Auto-Cleared' }).catch(function(){});
       }
       return true;
-    }).catch(function(){ _call('showToast','Failed to save description'); return false; });
+    }).catch(function(e){ _call('showToast','Failed to save description' + (e && e.message ? ': ' + e.message : '')); return false; });
   }
   // DESC-CHECKBOX-1: tick a description checkbox straight from the item page READ view (no edit session),
   // for anyone who can edit the item. Toggles the Nth stored taskItem (both sanitizers keep every taskItem,
@@ -36951,10 +37033,11 @@ try{window._frzMark&&window._frzMark('script-c')}catch(_e){}   // HANG-PROBE-1
     var stored = Array.isArray(p.sprintHistory)?p.sprintHistory:[];
     if(hist.length<=stored.length) return;
     if(!(_val('isAdmin',false)||_val('isEditor',false))) return;
-    if(p._shBackfilled) return; p._shBackfilled=true;   // guard the 500ms double-inject from a duplicate PUT
-    var ps=_val('projects',[])||[]; var i=ps.findIndex(function(x){return x.id===p.id;});
-    var patch=Object.assign({}, p, {sprintHistory:hist, _username:_call('getUsername')});
-    API.put('/api/projects/'+p.id, patch).then(function(updated){ if(i>-1) ps[i]=updated; p.sprintHistory=hist; }).catch(function(){});
+    // RELEASE-D H-7: no write any more. Opening an item used to PUT the whole in-memory copy (undoing other
+    // people's newer edits) to store a history the server discards anyway (sprintHistory is server-owned).
+    // The reconstructed history is kept on this tab's copy for display.
+    if(p._shBackfilled) return; p._shBackfilled=true;
+    p.sprintHistory=hist;
   }
   function _histClone(p){ return itemSprintHistory(p).map(function(h){ return {sprintId:h.sprintId, addedAt:h.addedAt||'', outcome:h.outcome||''}; }); }
   function _histCloseOpen(hist, sprintId, outcome){ for(var k=0;k<hist.length;k++){ if(hist[k].sprintId===sprintId && !hist[k].outcome){ hist[k].outcome=outcome; return true; } } return false; }
