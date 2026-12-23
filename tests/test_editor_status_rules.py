@@ -1,7 +1,7 @@
 """ITEM-PAGE-PARITY-1: the editor status rules are enforced by update_project for every screen and the API.
 
-- An editor cannot set a Released status (other terminal statuses such as Done are fine). Exception: a
-  recurring item whose due date has passed - the client auto-release runs in editors' browsers too.
+- An editor cannot set a Released status (other terminal statuses such as Done are fine). Recurring items
+  too: the old overdue-recurring exception went in Release B (the server's timer releases them since 6.62.89).
 - An editor cannot move an ACTIVE item that has a Team back to a non-active, non-terminal status; parking
   statuses (Blocked / off-flow / waiting / parked) are exempt, so flagging Blocked still works.
 - Admins are unrestricted; contributors keep their own rules (tested elsewhere)."""
@@ -82,10 +82,11 @@ def test_unchanged_status_and_other_edits_pass(client, team, editor_headers):
     assert _put(client, editor_headers, pid, name="Renamed").status_code == 200
 
 
-def test_overdue_recurring_item_may_be_auto_released_by_an_editor(client, team, editor_headers):
+def test_overdue_recurring_item_is_not_released_by_an_editor(client, team, editor_headers):
+    # RELEASE-B: the exception for the old in-browser auto-release is gone; the server releases these.
     _cfg(team)
     pid = _item(team, status="In Progress", recurrence="weekly", due="2020-01-06")
-    assert _put(client, editor_headers, pid, status="Released", releaseDate="2020-01-06").status_code == 200
+    assert _put(client, editor_headers, pid, status="Released", releaseDate="2020-01-06").status_code == 403
     pid2 = _item(team, status="In Progress", recurrence="weekly", due="2999-01-04")   # not due yet
     assert _put(client, editor_headers, pid2, status="Released").status_code == 403
 

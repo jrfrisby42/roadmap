@@ -19,9 +19,9 @@ def _hdr(team, user, role="admin"):
 
 
 @pytest.fixture
-def allow_admin(monkeypatch):
-    """Put username 'admin' on the operator allowlist for the duration of a test."""
-    monkeypatch.setattr(server, "SYS_STATUS_USERS", frozenset({"admin"}))
+def allow_admin(monkeypatch, team):
+    """Put this Org's 'admin' on the operator allowlist for the duration of a test (entries are org:username)."""
+    monkeypatch.setattr(server, "SYS_STATUS_USERS", frozenset({f"{team}:admin"}))
 
 
 # ── The gate (Addendum B) ─────────────────────────────────────────────────────
@@ -42,7 +42,7 @@ def test_unlisted_admin_gets_403(client, team, monkeypatch):
 def test_removing_the_check_would_admit_that_admin(client, team, monkeypatch):
     # The falsifiable other half: the SAME admin that 403s above gets 200 once listed - proving the
     # allowlist (not the role) is what refused them.
-    monkeypatch.setattr(server, "SYS_STATUS_USERS", frozenset({"admin"}))
+    monkeypatch.setattr(server, "SYS_STATUS_USERS", frozenset({f"{team}:admin"}))
     r = client.get("/api/system/status", headers=_hdr(team, "admin"))
     assert r.status_code == 200
 
@@ -57,7 +57,7 @@ def test_fail_closed_empty_allowlist(client, team, monkeypatch):
 def test_non_admin_role_refused(client, team, monkeypatch):
     # require_role("admin") still gates first: an editor whose name is even on the list is refused.
     # SEC-STAGE1 S1: the role is the STORED one, so the listed user must really be an editor.
-    monkeypatch.setattr(server, "SYS_STATUS_USERS", frozenset({"ed"}))
+    monkeypatch.setattr(server, "SYS_STATUS_USERS", frozenset({f"{team}:ed"}))
     r = client.get("/api/system/status", headers=_hdr(team, "ed", role="editor"))
     assert r.status_code == 403
 
@@ -229,7 +229,7 @@ def test_freshness_unreachable_degrades(monkeypatch):
 # ── The client boolean carrier (Addendum B1.3) ────────────────────────────────
 
 def test_all_carries_sysstatusvisible_true_for_listed(client, team, monkeypatch):
-    monkeypatch.setattr(server, "SYS_STATUS_USERS", frozenset({"admin"}))
+    monkeypatch.setattr(server, "SYS_STATUS_USERS", frozenset({f"{team}:admin"}))
     r = client.get("/api/all", headers=_hdr(team, "admin"))
     assert r.json()["sysStatusVisible"] is True
 

@@ -1991,6 +1991,14 @@ _PROCESS_START_TS = datetime.now(timezone.utc)
 SYS_STATUS_USERS = frozenset(
     u.strip() for u in os.environ.get("SYS_STATUS_USERS", "").split(",") if u.strip()
 )
+# RELEASE-B M-3 (code review 2026-12-22): entries are "org:username". A bare username used to match that name in
+# ANY Org, so whoever held an account with the operator's username anywhere (a new Org, or a deleted and re-added
+# account) got System status and the Microsoft sign-in setup. A bare entry now matches nothing (fail closed).
+if any(":" not in u for u in SYS_STATUS_USERS):
+    print("[SysStatus] SYS_STATUS_USERS entries must be org:username - entries without an Org are ignored")
+
+def _is_operator(auth: dict) -> bool:
+    return f"{auth.get('team', '')}:{auth.get('username', '')}" in SYS_STATUS_USERS
 
 app = FastAPI(title="Frazil Flow", version=APP_VERSION)
 
@@ -4282,10 +4290,10 @@ def sso_finish(request: FRequest, response: Response, body: dict = Body(default=
             "mustChangePassword": False, "ret": _sso_safe_ret(done.get("ret", "/")), "via": "microsoft"}
 
 @app.get("/api/sys/companies")
-def sys_companies(auth: dict = Depends(require_auth)):
+def sys_companies(auth: dict = Depends(require_role("admin"))):   # RELEASE-B M-3: admin role too, like System status
     """Operator-only (SYS_STATUS_USERS, like System status): the Companies and their Microsoft sign-in
     health. Never returns the key."""
-    if auth["username"] not in SYS_STATUS_USERS:
+    if not _is_operator(auth):
         raise HTTPException(403, "Restricted to the box operator")
     try:
         import cryptography  # noqa: F401
@@ -4925,7 +4933,7 @@ def get_all(auth: dict = Depends(require_auth)):
             # SYS-STATUS-1 (Addendum B1.3): a per-user boolean telling THIS user whether the admin
             # System tab should render for them. Only the boolean crosses to the browser - the
             # SYS_STATUS_USERS allowlist NEVER does, so it leaks nothing about who else is on it.
-            "sysStatusVisible": auth.get("username") in SYS_STATUS_USERS,
+            "sysStatusVisible": _is_operator(auth),
             # SHELL-IA-1 Stage 3: per-user top-bar-views IA (tabs + scope chip + rail hidden on collapse).
             # Stored on the user's own record in config['users'] (beside ownerFilter/revokedAt); returned
             # here as a plain per-user boolean. Default ON (opt-OUT): absent = ON; explicit false = the old
@@ -5166,7 +5174,7 @@ def system_status(auth: dict = Depends(require_role("admin"))):
     """Box observability, operator-only. Addendum B: the admin role is NOT sufficient (IT alone has
     five admins). The token's username must additionally be on the SYS_STATUS_USERS .env allowlist;
     fail-closed (empty/unset => nobody). Every probe is independently guarded (degrade, never 500)."""
-    if auth.get("username") not in SYS_STATUS_USERS:
+    if not _is_operator(auth):
         raise HTTPException(403, "System status is restricted to the box operator")
     teams = _sys_safe(_sys_teams_on_disk, [])
     per_team_cfg = {}
@@ -5665,9 +5673,15 @@ def _save_project(c, pid: int, data: dict, ts: str = None):
 # Key = {PREFIX}-{n}, prefix configured per product in Admin → Projects. Counter
 # is per-prefix and atomic within the transaction. Keys are immutable once set.
 def _next_key_seq(c, prefix: str) -> int:
+    """The next free number for `prefix`. RELEASE-B H-3: it skips a key an item already has. It used to hand out
+    the counter blindly, so one item holding a key ahead of the counter (a forged create, an old import) made the
+    insert hit the unique index; the failed insert rolled the counter back too, and every later create failed."""
     c.execute("INSERT INTO key_counters(prefix, seq) VALUES(?, 0) ON CONFLICT(prefix) DO NOTHING", (prefix,))
-    c.execute("UPDATE key_counters SET seq = seq + 1 WHERE prefix=?", (prefix,))
-    return c.execute("SELECT seq FROM key_counters WHERE prefix=?", (prefix,)).fetchone()[0]
+    while True:
+        c.execute("UPDATE key_counters SET seq = seq + 1 WHERE prefix=?", (prefix,))
+        seq = c.execute("SELECT seq FROM key_counters WHERE prefix=?", (prefix,)).fetchone()[0]
+        if not c.execute("SELECT 1 FROM projects WHERE item_key=? LIMIT 1", (f"{prefix}-{seq}",)).fetchone():
+            return seq
 
 def _product_prefix(c, product_name: str):
     if not product_name:
@@ -6109,8 +6123,8 @@ def _enforce_editor_status(old: dict, target: str, active_map: dict, terminal_ma
                            parking_maps: tuple):
     """ITEM-PAGE-PARITY-1: the editor status rules, enforced here for every screen (item page, List panel,
     modal, Kanban, mobile) and the API. Mirrors the client's editorStatusBlock(). Raises 403.
-    - An editor cannot set a Released status. Exception: a recurring item whose due date has passed - the
-      client auto-release (runAutoNotifications) runs in whoever's browser is open, editors included.
+    - An editor cannot set a Released status. (The overdue-recurring exception for the old in-browser
+      auto-release was removed in Release B: the server's timer releases recurring items since 6.62.89.)
     - An editor cannot move an ACTIVE item that has a Team (the client's isLockedActive) back to a
       non-active, non-terminal status. Parking states (Blocked, off-flow, waiting, parked) are exempt:
       flagging an item Blocked or waiting on someone is not a regression."""
@@ -6118,10 +6132,7 @@ def _enforce_editor_status(old: dict, target: str, active_map: dict, terminal_ma
     if not target or target == current:
         return
     if released_map.get(target):
-        recurring = (old.get("recurrence") or "none") != "none"
-        due = old.get("due") or ""
-        if not (recurring and due and due <= _today_mt_key()):
-            raise HTTPException(403, f'Editors cannot set the status to "{target}" - ask an admin to release it')
+        raise HTTPException(403, f'Editors cannot set the status to "{target}" - ask an admin to release it')
     locked_active = bool((old.get("dev") or "").strip()) and bool(active_map.get(current))
     if locked_active and not active_map.get(target) and not terminal_map.get(target):
         if any(m.get(target) for m in parking_maps):
@@ -6268,6 +6279,7 @@ def create_project(body: dict, auth: dict = Depends(require_role("admin", "edito
     # CHECKLIST-1: a create MAY seed steps (the New Item form, pre-filled from the Type template), but
     # only as text - normalized to fresh unticked steps, so a client can't forge ticks or who/when.
     body.pop("startAuto", None)   # GANTT-SPRINT-GUESS-1: only Flow sets it, never a client
+    body.pop("itemKey", None)     # RELEASE-B H-3: Flow numbers new items; a client-chosen key could block all creates
     _cl_seed = _checklist_fresh(body.pop("checklist", None))
     if _cl_seed:
         body["checklist"] = _cl_seed
@@ -8989,9 +9001,20 @@ def transfer_item(pid: int, body: dict = Body(...), auth: dict = Depends(require
                     "targetTeam": ref.get("targetTeam"), "targetId": ref.get("targetId"),
                     "targetKey": ref.get("number"), "url": ref.get("url")}
         if ref and ref.get("status") == "pending":
+            # RELEASE-B M-2: the recorded target is checked again, like a fresh request's. It used to be trusted,
+            # so a stale or planted marker moved the ticket into any Org (portal off, or not an Org at all). A
+            # marker that fails is dropped and this click starts a fresh transfer to the requested target.
+            _rt = re.sub(r"[^a-z0-9]", "", str(ref.get("targetTeam") or "").lower())
+            _rp = ref.get("targetProject") if ref.get("targetProject") is not None else tgt_project
+            if not (_rt and _rt != src_team and valid_team(_rt) and _intake_open(_rt)
+                    and (not _rp or _rp in _intake_projects(_rt))):
+                log.warning(f"[Transfer] {src_team} #{pid}: dropped a pending transfer to {_rt!r} that is no longer allowed")
+                src["externalRefs"] = [r for r in (src.get("externalRefs") or []) if r is not ref]
+                ref = None
+        if ref and ref.get("status") == "pending":
             op = ref.get("operationRef")
-            tgt_team = ref.get("targetTeam") or tgt_team               # resume the recorded target
-            tgt_project = ref.get("targetProject") if ref.get("targetProject") is not None else tgt_project
+            tgt_team = _rt                                             # resume the recorded (re-checked) target
+            tgt_project = _rp
         else:
             # ADDENDUM A1: eligibility guard on a FRESH transfer (a resume/short-circuit above has
             # already passed it). Refuse - never warn-and-proceed - and NAME what is in the way, so
@@ -10355,6 +10378,12 @@ def bulk_import(body: dict = Body(...), auth: dict = Depends(require_role("admin
     _projects = body.get("projects", []) or []
     if not isinstance(_projects, list) or not all(isinstance(p, dict) for p in _projects):
         raise HTTPException(422, "projects must be a list of items")
+    # RELEASE-B H-4: a Full Backup (/api/export) wraps each item as {"id", "data"} and nests settings and tables;
+    # loading it here turned every item into an empty shell and ignored the rest. Refuse it, before anything is
+    # deleted. A Full Backup is restored on the server by the operator.
+    if "_meta" in body or any(isinstance(p.get("data"), dict) and "name" not in p for p in _projects):
+        raise HTTPException(422, "This is a Full Backup file. Import loads Quick Export files only; "
+                                 "a Full Backup is restored on the server by the operator. Nothing was changed.")
     _seen_ids = set()
     for p in _projects:
         _i = _import_item_id(p.get("id"))
@@ -10424,6 +10453,11 @@ def bulk_import(body: dict = Body(...), auth: dict = Depends(require_role("admin
             # management path, not a client forgery surface. Blobs insert verbatim, so an
             # export that carried integration links restores them - dropping them would make
             # linked items look unlinked after a restore. No strip here, by decision.
+            # RELEASE-B M-2: except a PENDING transfer marker. It is not a link but an instruction (resuming the
+            # transfer moves the ticket to the Org it names), so a file must not be able to plant one.
+            if isinstance(p.get("externalRefs"), list):
+                p["externalRefs"] = [r for r in p["externalRefs"] if not (
+                    isinstance(r, dict) and r.get("system") == _TRANSFER_SYSTEM and r.get("status") == "pending")]
             if "assignee" in p:
                 p["assignee"] = _resolve_assignee(c, p.get("assignee"), users=_import_users)   # heal display-name assignees on restore
             if _keep is not None:
@@ -10797,7 +10831,7 @@ def get_jira_tickets(body: dict = Body(...), auth: dict = Depends(require_auth))
         with urlopen(req, timeout=8) as resp:
             data = json.loads(resp.read())
     except HTTPError as e:
-        raise HTTPException(e.code, e.read().decode(errors="replace")[:300])
+        raise _jira_upstream_error(e.code, e.read().decode(errors="replace")[:300])
     except URLError as e:
         raise HTTPException(503, str(e.reason))
     result = {}
@@ -11094,6 +11128,18 @@ def update_activity(aid: int, body: dict = Body(...),
 
 
 # ── Jira helpers ───────────────────────────────────────────────────────────────
+def _jira_upstream_error(code: int, msg: str) -> HTTPException:
+    """RELEASE-B H-5: Jira's HTTP error as Flow's answer. A Jira 401 used to pass straight through, and the page
+    reads any 401 as "your Flow session ended" - so an expired Jira token signed everyone out of Flow. A Jira 403
+    read as "requires a higher role". Both are now 502 (the upstream refused), with Jira's text after ours."""
+    jira_said = f" (Jira said: {msg[:200]})" if msg else ""
+    if code == 401:
+        return HTTPException(502, "Jira refused Flow's sign-in: the Jira API token may have expired. "
+                                  "An admin can check the connection in Admin > Jira." + jira_said)
+    if code == 403:
+        return HTTPException(502, "Jira refused the request: Flow's Jira account may not have access to this." + jira_said)
+    return HTTPException(code, msg)
+
 def _jira_req(method: str, path: str, payload: dict = None, timeout: int = 10):
     """Make a Jira REST API call. Raises HTTPException on failure."""
     url = f"{JIRA_BASE}{path}"
@@ -11108,7 +11154,7 @@ def _jira_req(method: str, path: str, payload: dict = None, timeout: int = 10):
             return json.loads(body) if body else {}
     except HTTPError as e:
         msg = e.read().decode(errors="replace")[:400]
-        raise HTTPException(e.code, msg)
+        raise _jira_upstream_error(e.code, msg)
     except URLError as e:
         raise HTTPException(503, str(e.reason))
 
@@ -11142,7 +11188,7 @@ def _jira_req_multipart(path: str, filename: str, content_type: str, data: bytes
             return json.loads(raw) if raw else []
     except HTTPError as e:
         msg = e.read().decode(errors="replace")[:400]
-        raise HTTPException(e.code, msg)
+        raise _jira_upstream_error(e.code, msg)
     except URLError as e:
         raise HTTPException(503, str(e.reason))
 
@@ -16166,12 +16212,31 @@ def _recur_release_day(due_iso: str):
     wd = d.weekday()   # Mon=0 .. Sun=6
     return d + _td(days=2) if wd == 5 else d + _td(days=1) if wd == 6 else d
 
+_RECUR_RESPAWN_DAYS = 14
+
+def _recur_next_cycle_missing(c, pid: int, p: dict, today) -> bool:
+    """RELEASE-B M-8: a recurring item that finished in the last _RECUR_RESPAWN_DAYS days and has no next cycle,
+    because the spawn after its release failed (the release commits first, so later runs used to skip it as
+    finished and the series ended without a word). Older ones are left alone: a series someone ended by
+    deleting its next cycle stays ended."""
+    from datetime import date as _date
+    days = []
+    for v in (p.get("releaseDate"), p.get("completedAt")):
+        try:
+            days.append(_date.fromisoformat(str(v or "")[:10]))
+        except ValueError:
+            pass
+    if not days or (today - max(days)).days > _RECUR_RESPAWN_DAYS:
+        return False
+    return c.execute("SELECT 1 FROM projects WHERE json_extract(data,'$.recurrence_parent')=? LIMIT 1",
+                     (pid,)).fetchone() is None
+
 def _auto_release_recurring(team: str, today_iso: str = None) -> dict:
     """Release every due, unfinished recurring item in one Org and spawn each next cycle. Idempotent: a
     released item is terminal, and spawn_recurrence returns the existing successor instead of a second."""
     from datetime import date as _date
     today = _date.fromisoformat(today_iso or _today_mt_key())
-    out = {"released": 0, "spawned": 0, "errors": 0}
+    out = {"released": 0, "spawned": 0, "respawned": 0, "errors": 0}
     with db(team) as c:
         cfg = {r["key"]: json.loads(r["value"]) for r in c.execute(
             "SELECT key, value FROM config WHERE key IN ('statusIsActive','statusIsReleased','statusIsBlocked',"
@@ -16185,6 +16250,7 @@ def _auto_release_recurring(team: str, today_iso: str = None) -> dict:
         return out
     for pid in cands:
         try:
+            respawn = False
             with db(team, immediate=True) as c:
                 row = c.execute("SELECT data FROM projects WHERE id=?", (pid,)).fetchone()
                 if not row:
@@ -16192,18 +16258,28 @@ def _auto_release_recurring(team: str, today_iso: str = None) -> dict:
                 p = json.loads(row["data"])
                 # Finished = the Org's terminal statuses AND the reserved Transferred / Duplicate (never in any
                 # Org's map; a transferred or duplicated recurring item keeps its recurrence, review #1).
-                if (p.get("recurrence") or "none") == "none" or terminal.get(p.get("status") or "") \
-                        or (p.get("status") or "") in RESERVED_TERMINAL_STATUSES:
+                if (p.get("recurrence") or "none") == "none" or (p.get("status") or "") in RESERVED_TERMINAL_STATUSES:
                     continue
-                day = _recur_release_day(p.get("due"))
-                if not day or today < day:
-                    continue
-                old = dict(p)
-                p["status"] = released
-                p["releaseDate"] = p.get("due")
-                now_ts = datetime.now(timezone.utc).isoformat()
-                _item_save_rules(c, pid, old, p, cfg, RECUR_ACTOR, now_ts)
-                _save_project(c, pid, p, now_ts)
+                if terminal.get(p.get("status") or ""):
+                    if not _recur_next_cycle_missing(c, pid, p, today):   # RELEASE-B M-8
+                        continue
+                    respawn = True
+                if not respawn:
+                    day = _recur_release_day(p.get("due"))
+                    if not day or today < day:
+                        continue
+                    old = dict(p)
+                    p["status"] = released
+                    p["releaseDate"] = p.get("due")
+                    now_ts = datetime.now(timezone.utc).isoformat()
+                    _item_save_rules(c, pid, old, p, cfg, RECUR_ACTOR, now_ts)
+                    _save_project(c, pid, p, now_ts)
+            if respawn:
+                r = spawn_recurrence(pid, {}, {"team": team, "username": RECUR_ACTOR, "role": "admin"})
+                if r and r.get("id"):
+                    out["respawned"] += 1
+                    log.warning(f"[AutoRelease] {team} #{pid}: its next cycle was missing; created #{r['id']}")
+                continue
             write_audit(team, "update", RECUR_ACTOR, pid, p.get("name", ""),
                         {"status": {"from": old.get("status"), "to": released},
                          "releaseDate": {"from": old.get("releaseDate"), "to": p.get("releaseDate")},

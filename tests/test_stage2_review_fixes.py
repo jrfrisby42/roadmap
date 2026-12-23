@@ -105,7 +105,7 @@ def test_recurring_release_leaves_transferred_and_duplicate_items_alone(team, mo
     monkeypatch.setattr(server, "_sync_recurrence_child_statuses", lambda *a, **k: {"updated": 0})
     pid = _item(team, status=reserved, recurrence="weekly", start="2026-12-01", due="2026-12-08")
     out = server._auto_release_recurring(team, today_iso="2026-12-15")
-    assert out == {"released": 0, "spawned": 0, "errors": 0}
+    assert out == {"released": 0, "spawned": 0, "respawned": 0, "errors": 0}
     p = _blob(team, pid)
     assert p["status"] == reserved and not p.get("completedAt") and not p.get("releaseDate")
     with server.db(team) as c:
