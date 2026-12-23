@@ -694,6 +694,12 @@ def require_auth(authorization: Optional[str] = Header(None),
                 cur_gen = int(urec.get("tokenGen") or 0)
                 if auth.get("gen", 0) != cur_gen:
                     raise HTTPException(401, "Session ended. Please log in again.")
+                # RELEASE-F M-18: a user deleted and created again under the same name starts at generation 0
+                # again, which revived their old tokens (an old viewer token reached admin routes once the name
+                # came back as an admin). A token issued before this record existed is refused.
+                _since = urec.get("tokenSince")
+                if _since and (int(auth.get("expiry") or 0) - _TOKEN_EXPIRY) < int(_since):
+                    raise HTTPException(401, "Session ended. Please log in again.")
                 # The STORED role wins over the one baked into the token (a role change applies at once).
                 _stored_role = urec.get("role") or "viewer"
                 if _stored_role not in _VALID_ROLES:
@@ -1030,6 +1036,10 @@ def init_team_db(team: str):
         -- Stage 2 (2026-12 review): the item page reads both by item; without these every read scanned the table
         CREATE INDEX IF NOT EXISTS idx_comments_item   ON comments(item_id);
         CREATE INDEX IF NOT EXISTS idx_activities_item ON activities(item_id);
+        -- RELEASE-F (review pass 2, N-16): item history reads the audit log by item, and the open-alert queries
+        -- filter activities by type then status; both scanned the whole table.
+        CREATE INDEX IF NOT EXISTS idx_audit_project ON audit_log(project_id, ts);
+        CREATE INDEX IF NOT EXISTS idx_activities_type_status ON activities(activity_type, status);
         CREATE TABLE IF NOT EXISTS key_counters (
             prefix          TEXT PRIMARY KEY,
             seq             INTEGER NOT NULL DEFAULT 0
@@ -1076,6 +1086,13 @@ def init_team_db(team: str):
             item_id     INTEGER NOT NULL,
             username    TEXT NOT NULL,
             PRIMARY KEY(item_id, username)
+        );
+        -- RELEASE-F M-11: what Jira's description held when Flow last replaced it (a fingerprint of its words),
+        -- so the next replace can tell that someone edited it in Jira since and ask before overwriting.
+        CREATE TABLE IF NOT EXISTS jira_desc_state (
+            ticket  TEXT PRIMARY KEY,
+            hash    TEXT NOT NULL,
+            at      TEXT NOT NULL
         );
         -- GANTT-BASELINE-1: frozen copies of the project plan (start/due per project) to compare the Gantt against.
         -- quarter = '2026-Q4' for the automatic start-of-quarter snapshot (one per quarter), NULL for one an admin took.
@@ -1337,6 +1354,7 @@ def init_team_db(team: str):
             ("idx_projects_parent",   "parent_id"), ("idx_projects_status",  "status"),
             ("idx_projects_product",  "product"),   ("idx_projects_owner",   "owner"),
             ("idx_projects_sprint",   "sprint_id"), ("idx_projects_archived","archived"),
+            ("idx_projects_arch_upd", "archived, updated_ts"),   # RELEASE-F N-16: the default List sort
         ]:
             c.execute(f"CREATE INDEX IF NOT EXISTS {_idx} ON projects({_expr})")
         # Partial unique index: keys are unique when present, many NULLs allowed.
@@ -2048,6 +2066,12 @@ _DEBUG_TRACEBACKS = os.environ.get("DEBUG_TRACEBACKS", "").strip().lower() in ("
 
 @app.exception_handler(Exception)
 async def _unhandled_exception_handler(request: _Request, exc: Exception):
+    # RELEASE-F N-16: a write that waited out the 5s lock timeout used to answer a bare 500. It is a "busy, try
+    # again" (the transaction rolled back, so a retry is safe): 503 + Retry-After, which the page retries once.
+    if isinstance(exc, sqlite3.OperationalError) and ("locked" in str(exc).lower() or "busy" in str(exc).lower()):
+        log.warning(f"[busy] {request.method} {request.url.path}: {exc}")
+        return JSONResponse(status_code=503, headers={"Retry-After": "2"},
+                            content={"detail": "Flow is busy saving other changes. Try again in a moment."})
     tb = _traceback.format_exc()
     log.error(f"[500] {request.method} {request.url.path}\n{tb}")
     if _DEBUG_TRACEBACKS:
@@ -2080,6 +2104,41 @@ def _configure_cors(app, allowed_origins):
 _allowed_origins = os.environ.get("CORS_ORIGINS", "").split(",")
 _allowed_origins = [o.strip() for o in _allowed_origins if o.strip()]
 _configure_cors(app, _allowed_origins)
+
+# ── Security headers on every response (RELEASE-F M-14) ───────────────────────────────────────────────────
+# Before this only the app page sent a (report-only) policy; the portal, /ticket, /my-tickets and /audit sent
+# nothing. A plain ASGI wrapper (not BaseHTTPMiddleware) so background tasks and streaming are untouched. A
+# header a route already set wins. Pages whose URL carries a token (/ticket, /my-tickets, reset/invite and
+# opt-out links) also send no-store and no Referer, so the token is neither cached nor leaked to a link target.
+_TOKEN_QS_RE = re.compile(rb'(^|&)(t|pwtoken|token)=')
+
+class _SecurityHeaders:
+    def __init__(self, app_):
+        self.app = app_
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            return await self.app(scope, receive, send)
+        path = scope.get("path") or ""
+        tokened = path in ("/ticket", "/my-tickets") or bool(_TOKEN_QS_RE.search(scope.get("query_string") or b""))
+
+        async def _send(msg):
+            if msg.get("type") == "http.response.start":
+                hs = [(k, v) for k, v in (msg.get("headers") or []) if not (tokened and k.lower() == b"cache-control")]
+                have = {k.lower() for k, _ in hs}
+                for k, v in ((b"x-content-type-options", b"nosniff"),
+                             (b"x-frame-options", b"SAMEORIGIN"),
+                             (b"referrer-policy", b"no-referrer" if tokened else b"strict-origin-when-cross-origin"),
+                             (b"strict-transport-security", b"max-age=31536000")):
+                    if k not in have:
+                        hs.append((k, v))
+                if tokened:
+                    hs.append((b"cache-control", b"no-store"))
+                msg["headers"] = hs
+            await send(msg)
+        await self.app(scope, receive, _send)
+
+app.add_middleware(_SecurityHeaders)
 
 # RELEASE-C M-14 (code review 2026-12-22): a content security policy for the app page, which holds the sign-in
 # tokens. REPORT-ONLY for now (J.R. 2026-12-23): browsers report what it would block to /api/csp-report and block
@@ -3733,11 +3792,19 @@ def ticket_status(team: str = "", id: str = "", t: str = ""):
         ).fetchall()
         _urow = c.execute("SELECT value FROM config WHERE key='users'").fetchone()
     p = json.loads(row["data"]); p["id"] = pid; p["_team"] = team_s
+    if not _is_reporter_ticket(p):
+        # RELEASE-F M-17: the reply route already refused a staff item; the page itself showed one to anyone
+        # holding a valid link (a link minted for an item that was never a ticket, or one re-sourced since).
+        return HTMLResponse(_ticket_error_page("Ticket not found."), status_code=404)
     try:
-        _viewers = {u.get("username") for u in json.loads(_urow["value"]) if isinstance(u, dict)
-                    and u.get("role") == "viewer"} if _urow else set()
+        _users = [u for u in json.loads(_urow["value"]) if isinstance(u, dict)] if _urow else []
     except Exception:
-        _viewers = set()
+        _users = []
+    _viewers = {u.get("username") for u in _users if u.get("role") == "viewer"}
+    # RELEASE-F M-17: the reporter sees their own uploads, not the files staff attached while working it
+    # (a staff upload is recorded `by` a Flow username; a portal upload `by` the reporter's address).
+    _staff = {u.get("username") for u in _users if u.get("username")}
+    p["attachments"] = [a for a in (p.get("attachments") or []) if not (isinstance(a, dict) and a.get("by") in _staff)]
     comments = [dict(c) for c in crows
                 if c["source"] == "portal" or (re.search(r'@reporter\b', c["body"] or '', re.I)
                                                and c["author"] not in _viewers)]   # RELEASE-C: viewers' notes stay internal
@@ -4738,6 +4805,11 @@ def sso_unlink_user(target_username: str, auth: dict = Depends(require_role("adm
         user = next((u for u in users if u["username"] == target_username), None)
         if not user:
             raise HTTPException(404, f"User '{target_username}' not found")
+        # RELEASE-F M-15: like "sign out everywhere", only the primary admin may do this to another admin (it
+        # signs them out and, for a non-builtin admin, leaves them with no password).
+        me = next((u for u in users if u["username"] == auth["username"]), None) or {}
+        if user.get("role") == "admin" and not me.get("builtin"):
+            raise HTTPException(403, "Only the primary admin can switch another admin off Microsoft")
         was = "linked" if user.get("entraOid") else ("invited" if user.get("ssoInvitedAt") else None)
         if not was:
             raise HTTPException(400, f"{target_username} does not sign in with Microsoft")
@@ -5064,6 +5136,117 @@ DEFAULT_DEFER_REASONS = [
     "Not Ready", "Deprioritised", "Waiting on External",
     "Resource Unavailable", "Other"
 ]
+
+# ── Rename a status or Space everywhere (RELEASE-F N-11) ─────────────────────────────────────────────
+# The Admin editors used to rename only the list and the page's own copy of the items: on the server every
+# item kept the old name and the flag maps still keyed it, so the renamed status lost its flags and, after
+# a reload, items sat in a status that no longer existed (7 on development, 12 on IT at 2026-12-23). This
+# renames the list entry, every config key that stores the name, and the items, in ONE transaction. Items
+# keep their updated_ts, so an open modal elsewhere does not 409 (its partial save does not carry status).
+_RENAME_BAD_CHARS = set('<>"')
+
+def _rename_name_ok(v) -> bool:
+    return (isinstance(v, str) and 0 < len(v.strip()) <= 200 and v == v.strip()
+            and not (set(v) & _RENAME_BAD_CHARS) and not any(ord(ch) < 32 for ch in v))
+
+def _rename_in_config(c, kind: str, old: str, new: str) -> list:
+    """Rewrite every config value that stores `old` as a status (kind 'status') or a Space name ('space').
+    Returns the keys it changed."""
+    rows = {r["key"]: r["value"] for r in c.execute("SELECT key, value FROM config").fetchall()}
+    changed = {}
+    def _load(k):
+        try:    return json.loads(rows[k])
+        except Exception: return None
+    def _rekey(k):                       # a dict keyed by the name
+        d = _load(k)
+        if isinstance(d, dict) and old in d:
+            changed[k] = {(new if kk == old else kk): vv for kk, vv in d.items()}
+    def _relist(k):                      # a list of names
+        v = _load(k)
+        if isinstance(v, list) and old in v:
+            changed[k] = [new if x == old else x for x in v]
+    def _revalue(k):                     # a dict whose VALUES are names
+        d = _load(k)
+        if isinstance(d, dict) and old in d.values():
+            changed[k] = {kk: (new if vv == old else vv) for kk, vv in d.items()}
+    if kind == "status":
+        _relist("statuses")
+        for k in rows:
+            if k.startswith("statusIs") or k == "statusIgnoreConflicts":
+                _rekey(k)
+        _rekey("jiraStatusMapping")       # Flow status -> Jira status
+        _revalue("jiraPullStatusMap")     # Jira status -> Flow status
+        _revalue("intakeProjectStatus")   # Space -> the status new portal tickets start in
+        prods = _load("products")
+        if isinstance(prods, list) and any(isinstance(p, dict) and old in (p.get("statuses") or []) for p in prods):
+            changed["products"] = [dict(p, statuses=[new if s == old else s for s in (p.get("statuses") or [])])
+                                   if isinstance(p, dict) and isinstance(p.get("statuses"), list) else p for p in prods]
+        boards = _load("boards")
+        if isinstance(boards, list):
+            hit = False
+            for b in boards:
+                for col in (b.get("columns") or []) if isinstance(b, dict) else []:
+                    if not isinstance(col, dict):
+                        continue
+                    if old in (col.get("statuses") or []):
+                        col["statuses"] = [new if s == old else s for s in col["statuses"]]; hit = True
+                    if col.get("dropStatus") == old:
+                        col["dropStatus"] = new; hit = True
+            if hit:
+                changed["boards"] = boards
+    else:
+        prods = _load("products")
+        if isinstance(prods, list):
+            changed["products"] = [dict(p, name=new) if isinstance(p, dict) and p.get("name") == old else p
+                                   for p in prods]
+        for k in ("productIgnoreConflicts", "jiraProjectMapping", "intakeProjectEmails", "intakeProjectStatus"):
+            _rekey(k)
+        _relist("intakeProjects")
+    for k, v in changed.items():
+        c.execute("UPDATE config SET value=? WHERE key=?", (json.dumps(v), k))
+    return sorted(changed)
+
+@app.post("/api/admin/rename")
+def rename_everywhere(body: dict = Body(...), request: FRequest = None, auth: dict = Depends(require_role("admin"))):
+    """{kind: "status"|"space", from, to}. Renames the list entry, the config that stores the name, and the
+    items. 404 when `from` is not on the list, 409 when `to` already is (that would merge two, not rename)."""
+    team = auth["team"]
+    kind = body.get("kind")
+    old, new = body.get("from"), body.get("to")
+    if kind not in ("status", "space"):
+        raise HTTPException(422, 'kind must be "status" or "space"')
+    if not isinstance(old, str) or not old:
+        raise HTTPException(422, "Say which name to rename")
+    if not _rename_name_ok(new):
+        raise HTTPException(422, "The new name must be 1 to 200 characters, with no < > \" or line breaks")
+    if new == old:
+        return {"ok": True, "items": 0, "configKeys": [], "configVersions": {}}
+    list_key, field = ("statuses", "status") if kind == "status" else ("products", "product")
+    with db(team, immediate=True) as c:
+        _cfg_base_check(c, list_key, request)
+        row = c.execute("SELECT value FROM config WHERE key=?", (list_key,)).fetchone()
+        cur = json.loads(row["value"]) if row else []
+        names = [x if kind == "status" else (x.get("name") if isinstance(x, dict) else None) for x in cur]
+        label = "status" if kind == "status" else "Space"
+        if old not in names:
+            raise HTTPException(404, f'There is no {label} called "{old}"')
+        if new in names:
+            raise HTTPException(409, f'There is already a {label} called "{new}"')
+        keys = _rename_in_config(c, kind, old, new)
+        if kind == "status":
+            # Rename the time-in-status rows FIRST: the trigger then sees no status change and keeps `since`.
+            c.execute("UPDATE status_since SET status=? WHERE status=?", (new, old))
+        n = 0
+        for r in c.execute(f"SELECT id, data, updated_ts FROM projects WHERE {field}=?", (old,)).fetchall():
+            p = json.loads(r["data"])
+            if p.get(field) != old:
+                continue
+            p[field] = new
+            _save_project(c, r["id"], p, ts=r["updated_ts"])   # keep updated_ts: an open modal must not 409
+            n += 1
+    write_audit(team, f"{kind}:rename", auth["username"], None, "", changes={"from": old, "to": new, "items": n,
+                                                                             "configKeys": keys})
+    return {"ok": True, "items": n, "configKeys": keys, "configVersions": _cfg_versions(team, *keys)}
 
 @app.post("/api/admin/seed-reasons")
 def seed_reasons(auth: dict = Depends(require_role("admin"))):
@@ -7556,11 +7739,13 @@ def _guard_users_write(team: str, body, caller: str, c=None):
         # SSO-UNLINK-1: ssoOff (an admin switched them back to a password) and tokenGen (SESSION-SLIDE-1 "sign
         # out everywhere") are server-owned too - the form never carries tokenGen, so an admin save used to
         # reset it to 0 and bring signed-out sessions back.
-        for _k in ("entraOid", "entraLinkedAt", "ssoAt", "ssoInvitedAt", "ssoOff", "tokenGen"):
+        for _k in ("entraOid", "entraLinkedAt", "ssoAt", "ssoInvitedAt", "ssoOff", "tokenGen", "tokenSince"):
             if prev and prev.get(_k):
                 u[_k] = prev[_k]
             else:
                 u.pop(_k, None)
+        if prev is None:   # RELEASE-F M-18: a new record (incl. a deleted name added back) - older tokens are dead
+            u["tokenSince"] = int(time.time())
         u.pop("microsoft", None); u.pop("pending", None); u.pop("msInvited", None)   # read-only flags /api/all adds; never stored            # avatarInitials/avatarColor are user-owned (set via /api/users/self/avatar).
         # The admin user form doesn't include them, so inherit here or an admin save
         # would wipe a user's chosen monogram/color.
@@ -7605,6 +7790,10 @@ def _guard_users_write(team: str, body, caller: str, c=None):
                     raise HTTPException(403, "Only the primary admin can change another admin's role")
                 if (u.get("email") or "").strip().lower() != (prev.get("email") or "").strip().lower():
                     raise HTTPException(403, "Only the primary admin can change another admin's email")
+                if bool(u.get("revokedAt")) != bool(prev.get("revokedAt")):   # RELEASE-F M-15
+                    raise HTTPException(403, "Only the primary admin can revoke or restore another admin")
+                if prev.get("revokedAt"):
+                    u["revokedAt"] = prev["revokedAt"]
         # SEC-STAGE1 S2: a changed password ends that user's existing sessions.
         if prev and u.get("password") and u.get("password") != prev.get("password"):
             _bump_token_gen(u)
@@ -11710,7 +11899,8 @@ class AssetHubClient:
         # WRITE-1b: the FIRST write verb on this client. Same bounded retry / timeout /
         # correlation / no-timer behavior as GET; the body is JSON-encoded once and sent
         # under the sole Bearer header. Retry on a POST is safe here only because the sole
-        # POST target (service-event ingest) is idempotent on (source_system, source_reference).
+        # POST target (service-event ingest) is idempotent on (source_system, source_reference,
+        # asset) (contract 1.4.1 Part F: one Flow item records one event per linked asset).
         return self._request("POST", path, params=params, body=body)
 
     # ── internals ──
@@ -11951,7 +12141,8 @@ def _assethub_fetch_asset(client, pubid):
     return res.get("data")
 
 @app.post("/api/items/{pid}/asset-links")
-def link_asset(pid: int, body: dict = Body(...), auth: dict = Depends(require_role("admin", "editor"))):
+def link_asset(pid: int, body: dict = Body(...), background: BackgroundTasks = None,
+               auth: dict = Depends(require_role("admin", "editor"))):
     """Link the item to an asset. The SERVER fetches the AssetResponse by public id through
     AssetHubClient (the same path refresh uses) and caches THAT, so assetCache always reflects the
     authoritative record - never client-asserted content. Any `asset` object in the request body
@@ -12002,6 +12193,19 @@ def link_asset(pid: int, body: dict = Body(...), auth: dict = Depends(require_ro
         _save_project(c, pid, p)                                          # re-syncs item_assets from assetLinks
     write_audit(team, "asset-link", username, pid, p.get("name", ""),
                 changes={"asset": pubid, "tag": (asset or {}).get("asset_tag"), "role": role})
+    # RELEASE-F ASSET-LINK-SEND (J.R. 2026-12-23): the service event goes out when an item is FINISHED,
+    # so an asset linked to an item that is already finished would never get one (IT item 338). Send
+    # it now, for this asset only, with the item's original completedAt as occurred_at.
+    try:
+        with db(team) as c:
+            row = c.execute("SELECT value FROM config WHERE key='statusIsTerminal'").fetchone()
+        if (json.loads(row["value"]) if row else {}).get(p.get("status")) and _assethub_configured(team):
+            if background is not None:
+                background.add_task(_dispatch_service_events, team, pid, _ASSETHUB_SYSTEM_ROLE, {pubid})
+            else:
+                _dispatch_service_events(team, pid, _ASSETHUB_SYSTEM_ROLE, {pubid})
+    except Exception as e:
+        log.warning(f"[AssetHub] service-event on link failed for item {pid}: {e}")
     return {"ok": True, "assetLinks": p["assetLinks"], "assetCache": p["assetCache"]}
 
 @app.delete("/api/items/{pid}/asset-links/{public_id}")
@@ -12172,7 +12376,10 @@ def _assignee_email_for_service_event(c, assignee) -> str:
 def _assethub_service_event_body(item: dict, pid, actor_email: str, service_type: str) -> dict:
     """Build the service-event request body from a resolved item. Only contract-allowed keys
     are included (unknown top-level fields are a 422). `source_reference` is the numeric Flow
-    item id as a string (stable across product re-keys), the idempotency key with source_system.
+    item id as a string (stable across product re-keys); with source_system and the asset it is the
+    idempotency key (contract 1.4.1 Part F). The key has no Org in it: two Flow Orgs connected to the
+    SAME AssetHub team that link the same asset from items with the same number would collide (the
+    second is answered as a replay). Only `it` is connected today.
     `actor_email` is included ONLY when non-empty (never sent as ""). `service_type` is resolved
     by the caller via _resolve_service_type (always a valid SERVICE_TYPE_VOCAB member)."""
     summary = (item.get("name") or item.get("itemKey") or "Resolved").strip()[:255] or "Resolved"
@@ -12192,15 +12399,18 @@ def _assethub_service_event_body(item: dict, pid, actor_email: str, service_type
         body["occurred_at"] = occurred
     return body
 
-def _dispatch_service_events(team: str, pid: int, role_for_client: str = _ASSETHUB_SYSTEM_ROLE):
+def _dispatch_service_events(team: str, pid: int, role_for_client: str = _ASSETHUB_SYSTEM_ROLE,
+                             only: set = None):
     """Send one ServiceEvent per linked asset for a resolved item, then record the per-asset
     outcome on the item's server-owned `assetServiceSync` field. Deferred (BackgroundTask) so it
     adds ~0 to the interactive resolution. Bounded and timer-free: each send uses the client's
     <=3-attempt retry; failures are recorded distinctly (404 asset-gone, missing_scope misconfig,
     validation_error, unreachable, ...) and NOT retried by any loop or timer here. A failed send is
     retried only by an explicit action or the next genuine terminal transition. AssetHub idempotency
-    on (source_system, source_reference) is the safety net for the race/retry cases, not a licence to
-    send on every save (the trigger already fires only on the transition)."""
+    on (source_system, source_reference, asset) (contract 1.4.1 Part F) is the safety net for the
+    race/retry cases, not a licence to send on every save (the trigger already fires only on the
+    transition). `only` = a set of asset public ids: send to those links alone (RELEASE-F
+    ASSET-LINK-SEND: an asset linked to an already-finished item), leaving the others' records alone."""
     try:
         with db(team) as c:
             row = c.execute("SELECT data FROM projects WHERE id=?", (pid,)).fetchone()
@@ -12223,7 +12433,7 @@ def _dispatch_service_events(team: str, pid: int, role_for_client: str = _ASSETH
     outcomes = {}
     for l in links[:_ASSET_LINK_CAP]:
         pubid = str((l or {}).get("publicId") or "").strip() if isinstance(l, dict) else ""
-        if not pubid:
+        if not pubid or (only is not None and pubid not in only):
             continue
         # No-actor path (contract 1.2.1): when there is no resolvable assignee email we STILL send,
         # with actor_email OMITTED from the body (never ""); AssetHub routes an absent actor to
@@ -13278,6 +13488,27 @@ def _capture_jira_desc_once(team, ticket_key, username, project_id=None, project
                 changes={"ticket": ticket_key, "original_adf": original_adf})
     return True
 
+def _adf_words_hash(adf) -> str:
+    """A fingerprint of the WORDS in an ADF description (structure, marks and Jira's re-serialisation ignored),
+    so Flow's own push read back from Jira matches itself. "" for no description."""
+    out = []
+    def walk(n):
+        if isinstance(n, dict):
+            if isinstance(n.get("text"), str):
+                out.append(n["text"])
+            for ch in n.get("content") or []:
+                walk(ch)
+        elif isinstance(n, list):
+            for ch in n:
+                walk(ch)
+    walk(adf)
+    words = " ".join(" ".join(out).split())
+    return hashlib.sha1(words.encode("utf-8")).hexdigest() if words else ""
+
+def _jira_desc_now(key: str):
+    data = _jira_req("GET", f"/rest/api/3/issue/{key}?fields=description")
+    return _adf_words_hash((data.get("fields") or {}).get("description"))
+
 @app.put("/api/jira/issue/{key}")
 def update_jira_issue(key: str, body: dict = Body(...),
                       auth: dict = Depends(require_role("admin", "editor"))):
@@ -13290,9 +13521,37 @@ def update_jira_issue(key: str, body: dict = Body(...),
     # never forwarded to Jira (we only forward {"fields": fields}). Absent/false → behavior is
     # byte-for-byte unchanged. True → snapshot the current Jira description exactly once, fail-
     # closed, BEFORE overwriting. No client sends flowReplace until Stage 2, so this is inert today.
+    team = auth["team"]
+    replacing = bool(body.get("flowReplace")) and "description" in fields
     if body.get("flowReplace"):
-        _capture_jira_desc_once(auth["team"], key, auth.get("username", ""))
+        _capture_jira_desc_once(team, key, auth.get("username", ""))
+    if replacing:
+        # RELEASE-F M-11: refuse to overwrite text someone changed in Jira since Flow last replaced it, unless the
+        # person said to (`force`). No record yet (first push, or the read-back failed) = no check, as before.
+        with db(team) as c:
+            row = c.execute("SELECT hash FROM jira_desc_state WHERE ticket=?", (key,)).fetchone()
+        if row and not body.get("force"):
+            try:
+                now_hash = _jira_desc_now(key)
+            except Exception:
+                raise HTTPException(502, "Could not read the Jira description before replacing it; not replacing. "
+                                         "Your text is saved in Flow.")
+            if now_hash != row["hash"]:
+                raise HTTPException(409, f"The description of {key} was changed in Jira since Flow last sent it. "
+                                         "Replacing it would lose that change.")
     _jira_req("PUT", f"/rest/api/3/issue/{key}", {"fields": fields})
+    if replacing:
+        try:   # read back what Jira now holds (it re-serialises what we send)
+            h = _jira_desc_now(key)
+            with db(team) as c:
+                c.execute("INSERT INTO jira_desc_state(ticket,hash,at) VALUES(?,?,?) ON CONFLICT(ticket) DO UPDATE "
+                          "SET hash=excluded.hash, at=excluded.at", (key, h, datetime.now(timezone.utc).isoformat()))
+        except Exception as e:
+            log.warning(f"[Jira] description read-back failed for {key}: {e}")
+            with db(team) as c:
+                c.execute("DELETE FROM jira_desc_state WHERE ticket=?", (key,))
+        if body.get("force"):
+            write_audit(team, "jira:desc-force", auth.get("username", ""), changes={"ticket": key})
     return {"ok": True}
 
 @app.delete("/api/jira/issue/{key}")
@@ -16282,7 +16541,7 @@ def commit_planning_session(session_id: str, body: dict = Body(...),
     # SERVER integration identity (never the committing user's role), and commits are admin/editor
     # gated, so a Contributor can never originate a send (D13). source_reference is str(pid) in
     # _dispatch_service_events - IDENTICAL to the update-driven send - so AssetHub's
-    # (source_system, source_reference) uniqueness dedupes a commit send + any belt-and-suspenders
+    # (source_system, source_reference, asset) uniqueness dedupes a commit send + any belt-and-suspenders
     # update_project PUT for the same close to ONE ServiceEvent (the references cannot diverge).
     # completedAt (occurred_at) was set inside the transaction (C1), so the body matches too.
     try:
@@ -17104,7 +17363,7 @@ def send_todo_reminders(verbose=False, dry_run=False, now_utc=None, only_team=No
     from datetime import date
     today_key = _today_mt_key(now_utc)
     run_dt = now_utc or datetime.now(timezone.utc)
-    out = {"date": today_key, "emails": 0, "slack": 0, "skipped_weekend": False}
+    out = {"date": today_key, "emails": 0, "slack": 0, "skipped_weekend": False, "failed": 0}
     if date.fromisoformat(today_key).weekday() >= 5:
         out["skipped_weekend"] = True
         if verbose:
@@ -17148,6 +17407,7 @@ def send_todo_reminders(verbose=False, dry_run=False, now_utc=None, only_team=No
                             with db(team) as c:   # the next "newly assigned" window starts at this run
                                 c.execute("UPDATE user_prefs SET assign_since=? WHERE username=?", (run_dt.isoformat(), un))
                         except Exception as e:
+                            out["failed"] += 1
                             _todo_release(team, un, "todo_email_sent_on")
                             log.warning(f"[todo-reminders] email failed for {team}/{un}: {e}")
                 if rows and slack_on and email:
@@ -17162,9 +17422,11 @@ def send_todo_reminders(verbose=False, dry_run=False, now_utc=None, only_team=No
                             _slack_post_dm(token, uid, _todo_slack_text(team, rows, today_key))
                             out["slack"] += 1
                         except Exception as e:
+                            out["failed"] += 1
                             _todo_release(team, un, "todo_slack_sent_on")
                             log.warning(f"[todo-reminders] Slack DM failed for {team}/{un}: {e}")
         except Exception as e:
+            out["failed"] += 1
             log.warning(f"[todo-reminders] team {team} failed: {e}")
     if verbose:
         print(f"[todo-reminders] {today_key}: {out['emails']} email(s), {out['slack']} Slack DM(s)"
@@ -17406,9 +17668,12 @@ def _render_digest_email(team, scope_label, s, base_url, sla_enabled=True):
                  f'<div style="margin-top:16px;color:#9aa4b1;font-size:11px">Weekly queue-health digest from Frazil Flow.</div></div>')
     return subj, text, body_html
 
-def send_team_digests(verbose=False):
+def send_team_digests(verbose=False, stats: dict = None):
     """Send the weekly digest for every team with digestConfig.enabled. Returns the send count.
-    Team-wide summary -> intakeNotifyEmail; per-department summary -> departmentMeta[d].emails."""
+    Team-wide summary -> intakeNotifyEmail; per-department summary -> departmentMeta[d].emails.
+    `stats["failed"]` (RELEASE-F M-9) counts failed sends and Orgs, so the timer can exit non-zero."""
+    stats = stats if stats is not None else {}
+    stats.setdefault("failed", 0)
     now_dt = datetime.now(timezone.utc)
     try:
         teams = [d for d in sorted(os.listdir(TENANTS_DIR))
@@ -17454,9 +17719,11 @@ def send_team_digests(verbose=False):
                     if verbose:
                         print(f"[digest] {team} -> {email} ({label or 'team-wide'})")
                 except Exception as e:
+                    stats["failed"] += 1
                     if verbose:
                         print(f"[digest] FAILED {team} -> {email}: {e}")
         except Exception as e:
+            stats["failed"] += 1
             if verbose:
                 print(f"[digest] team {team} error: {e}")
     return sent
@@ -18517,16 +18784,31 @@ def send_exec_deck(teams: list, to_addr: str, verbose: bool = False, today: date
 
 
 # ── Entry point ──────────────────────────────────────────────────────────────
+def _run_failed(res) -> bool:
+    """RELEASE-F M-9: did a timer run fail anywhere? An `error` / `...Error` entry at any depth (an Org whose DB
+    could not be read, a Jira pull or release-date step that threw, a recurring pass that failed). Per-issue
+    counts such as linked "errors" (a deleted Jira issue) are not failures of the run."""
+    if isinstance(res, dict):
+        return any(((k == "error" or str(k).endswith("Error")) and v) or _run_failed(v) for k, v in res.items())
+    return False
+
 if __name__ == "__main__":
     # JIRA-SERVER-SYNC-1: background Jira sync (systemd timer every 5 min): sync due Orgs + exit.
     if "--sync-jira" in sys.argv:
         _only = sys.argv[sys.argv.index("--team") + 1] if "--team" in sys.argv[:-1] else None
+        # RELEASE-F M-9: exit 1 when any step failed, so systemd marks the run failed (`systemctl --failed`,
+        # OnFailure=) instead of every run looking fine. Each step still runs for every Org first.
+        _failed = False
         try:   # D4: release due recurring items first (every Org, Jira or not), then the Jira sync
-            run_recurring_release(verbose=True, only_team=_only)
+            _rr = run_recurring_release(verbose=True, only_team=_only)
+            _failed = _run_failed(_rr) or any(isinstance(r, dict) and r.get("errors") for r in _rr.values())
         except Exception as e:
-            print(f"[auto-release] failed: {e}")
-        run_jira_sync(verbose=True, only_team=_only, force="--force" in sys.argv)
-        sys.exit(0)
+            print(f"[auto-release] failed: {e}"); _failed = True
+        try:
+            _failed = _run_failed(run_jira_sync(verbose=True, only_team=_only, force="--force" in sys.argv)) or _failed
+        except Exception as e:
+            print(f"[jira-sync] failed: {e}"); _failed = True
+        sys.exit(1 if _failed else 0)
     # EXEC-DECK-1: monthly exec slides (systemd timer on the 1st): build + email + exit.
     if "--send-exec-deck" in sys.argv:
         _teams = sys.argv[sys.argv.index("--teams") + 1].split(",") if "--teams" in sys.argv[:-1] else ["development", "it"]
@@ -18537,13 +18819,14 @@ if __name__ == "__main__":
         sys.exit(0)
     # Weekly queue-health digest (run by a systemd timer): send + exit, never start the server.
     if "--send-digests" in sys.argv:
-        _n = send_team_digests(verbose=True)
-        print(f"[digest] sent {_n} email(s)")
-        sys.exit(0)
+        _st = {}
+        _n = send_team_digests(verbose=True, stats=_st)
+        print(f"[digest] sent {_n} email(s), {_st.get('failed', 0)} failed")
+        sys.exit(1 if _st.get("failed") else 0)   # RELEASE-F M-9
     # TODO-EMAIL-1: weekday-morning To-do reminders (systemd timer): send + exit, never start the server.
     if "--send-todo-reminders" in sys.argv:
         _only = sys.argv[sys.argv.index("--team") + 1] if "--team" in sys.argv[:-1] else None
-        send_todo_reminders(verbose=True, dry_run="--dry-run" in sys.argv, only_team=_only)
-        sys.exit(0)
+        _out = send_todo_reminders(verbose=True, dry_run="--dry-run" in sys.argv, only_team=_only)
+        sys.exit(1 if (_out or {}).get("failed") else 0)   # RELEASE-F M-9
     import uvicorn
     uvicorn.run("server:app", host="0.0.0.0", port=8000, reload=False)
