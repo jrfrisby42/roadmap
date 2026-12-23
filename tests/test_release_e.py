@@ -250,6 +250,10 @@ def test_a_sync_pass_that_changed_nothing_writes_nothing():
     assert not server._jira_sync_write_needed(stored, {**base, "jiraLastSync": "now"})
     assert server._jira_sync_write_needed(stored, {**base, "jiraCache": {"FRAZ-1": {"status": "Done"}}, "jiraLastSync": "now"})
     assert server._jira_sync_write_needed(json.dumps({**base, "jiraLastSync": stale}), {**base, "jiraLastSync": "now"})
+    # each cached issue's own syncedAt changes on every fetch and must not count as a change (6.62.95)
+    a = {"name": "x", "jiraCache": {"FRAZ-1": {"status": "Open", "syncedAt": "2026-12-23 18:32:00 UTC"}}, "jiraLastSync": fresh}
+    b = {"name": "x", "jiraCache": {"FRAZ-1": {"status": "Open", "syncedAt": "2026-12-23 18:47:00 UTC"}}, "jiraLastSync": "now"}
+    assert not server._jira_sync_write_needed(json.dumps(a), b)
 
 
 # ── small items ───────────────────────────────────────────────────────────────────────────────────────
