@@ -163,6 +163,8 @@ journalctl -u roadmap-jira-sync.service --no-pager | tail     # per-run results
 Flags: `--team <slug>` limits the run to one Organization; `--force` ignores the interval. To pause it,
 `sudo systemctl stop roadmap-jira-sync.timer` (or turn Background Pull-Sync off for the Organization).
 
+**Failed runs (Release F, review M-9):** `--sync-jira`, `--send-digests` and `--send-todo-reminders` exit 1 when any step failed (an Organization whose database could not be read, a Jira pull or recurring release that threw, an email or Slack send that failed); every Organization is still tried first. systemd then marks that run failed, so `systemctl --failed` and `systemctl status roadmap-jira-sync.service` show it. A single Jira issue Flow could not read (deleted in Jira) is not a failed run. No alert is wired yet: an `OnFailure=` unit that emails is the next step if wanted.
+
 ### Weekday-morning To-do reminders (TODO-EMAIL-1)
 
 `python server.py --send-todo-reminders` emails each user their open To-dos that are due today or overdue
